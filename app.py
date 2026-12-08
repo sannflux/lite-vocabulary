@@ -483,36 +483,32 @@ with tab_vocab:
     if search:
         show_df = show_df[show_df["vocab"].str.contains(search, case=False, na=False)]
 
+    # A real checkbox column: ticks stay when you tap other cells
+    show_df.insert(0, "delete", False)
     edited_df = st.data_editor(
         show_df,
-        num_rows="dynamic",
+        num_rows="fixed",
         use_container_width=True,
         hide_index=True,
         column_config={
+            "delete": st.column_config.CheckboxColumn("🗑️", width="small"),
             "status": st.column_config.SelectboxColumn(
                 "Status", options=["New", "Done"], required=True
-            )
+            ),
         },
     )
+
+    n_del = int(edited_df["delete"].sum())
+    if n_del:
+        st.warning(f"{n_del} kata akan dihapus saat Save Changes.")
 
     col_save, col_reset = st.columns(2)
 
     if col_save.button("💾 Save Changes", type="primary", use_container_width=True):
         full = st.session_state.vocab_df.copy()
-        common = [i for i in edited_df.index if i in full.index]
-        if common:
-            full.loc[common, ["vocab", "phrase", "status"]] = (
-                edited_df.loc[common, ["vocab", "phrase", "status"]].values
-            )
-        new_idx = [i for i in edited_df.index if i not in full.index]
-        if new_idx:
-            full = pd.concat(
-                [full, edited_df.loc[new_idx, ["vocab", "phrase", "status"]]],
-                ignore_index=True,
-            )
-        removed = [i for i in show_df.index if i not in edited_df.index]
-        if removed:
-            full = full.drop(index=removed).reset_index(drop=True)
+        cols = ["vocab", "phrase", "status"]
+        full.loc[edited_df.index, cols] = edited_df[cols].fillna("").values
+        full = full.drop(index=edited_df.index[edited_df["delete"]]).reset_index(drop=True)
 
         st.session_state.vocab_df = full
         save_vocab(full)
