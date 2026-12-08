@@ -86,7 +86,7 @@ def save_vocab(df: pd.DataFrame):
 def get_gemini():
     genai.configure(api_key=GEMINI_API_KEY)
     return genai.GenerativeModel(
-        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
         generation_config={"response_mime_type": "application/json", "temperature": 0.1},
     )
 
