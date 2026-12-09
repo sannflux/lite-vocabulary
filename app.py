@@ -479,15 +479,21 @@ with tab_vocab:
     st.subheader(f"Vocabulary ({total} words)")
 
     search  = st.text_input("🔎 Search", "", key="t2_search").strip().lower()
+    status_filter = st.radio("Tampilkan", ["New", "Done", "All"], horizontal=True, key="t2_status")
     show_df = st.session_state.vocab_df.copy()
+    if status_filter != "All":
+        show_df = show_df[show_df["status"] == status_filter]
     if search:
         show_df = show_df[show_df["vocab"].str.contains(search, case=False, na=False)]
+
+    st.caption(f"{len(show_df)} dari {total} kata · scroll di dalam tabel untuk lihat semua")
 
     # A real checkbox column: ticks stay when you tap other cells
     show_df.insert(0, "delete", False)
     edited_df = st.data_editor(
         show_df,
         num_rows="fixed",
+        height=600,
         use_container_width=True,
         hide_index=True,
         column_config={
