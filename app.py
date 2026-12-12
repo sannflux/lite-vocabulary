@@ -3,7 +3,7 @@
 
 Tabs: Add | Vocabulary | Generate
 Front: English example sentence with the target vocabulary highlighted in orange.
-Back: English sentence, dashed divider, POS, IPA, short meaning, Indonesian translation.
+Back: dashed divider, POS, IPA, short meaning, and Indonesian translation (English sentence is not repeated).
 Output: UTF-8 tab-separated .txt file for Anki Basic note type.
 
 Required Streamlit secrets:
@@ -495,25 +495,38 @@ def _front_missing(notes: list[dict]) -> list[str]:
 
 
 def build_back(note: dict) -> str:
-    phrase = str(note.get("phrase") or note.get("phrase_en") or "").strip()
+    """Build the answer side without repeating the English sentence from Front.
+
+    Block elements with margins create clear blank space on Anki Desktop and AnkiDroid.
+    The dashed rule remains as a visual divider between the two sides of the card.
+    """
     pos = str(note.get("part_of_speech", "")).strip()
     ipa = str(note.get("pronunciation_ipa", "")).strip()
     meaning = str(note.get("translation", "")).strip()
     translated_sentence = _back_sentence(note)
 
-    parts: list[str] = []
-    if phrase:
-        parts.append(html.escape(phrase))
-    parts.append('<hr style="border:0;border-top:1px dashed #999;">')
+    parts: list[str] = [
+        '<hr style="border:0;border-top:1px dashed #999;margin:0.35em 0 1.25em 0;">'
+    ]
 
     meta = " · ".join(part for part in [pos, ipa] if part)
     if meta:
-        parts.append(f"<b>{html.escape(meta)}</b>")
+        parts.append(
+            '<div style="margin:0 0 1.15em 0;line-height:1.5;">'
+            f"<b>{html.escape(meta)}</b></div>"
+        )
     if meaning:
-        parts.append(f"<b>Meaning:</b> {html.escape(meaning)}")
+        parts.append(
+            '<div style="margin:0 0 1.35em 0;line-height:1.5;">'
+            f"<b>Meaning:</b> {html.escape(meaning)}</div>"
+        )
     if translated_sentence:
-        parts.append(translated_sentence)
-    return "<br>".join(parts)
+        parts.append(
+            '<div style="margin:0.15em 0 0 0;line-height:1.65;">'
+            f"{translated_sentence}</div>"
+        )
+
+    return "\n".join(parts)
 
 
 def create_anki_tsv(notes: list[dict]) -> bytes:
