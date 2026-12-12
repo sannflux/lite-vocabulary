@@ -87,26 +87,39 @@ def get_gemini():
     genai.configure(api_key=GEMINI_API_KEY)
     return genai.GenerativeModel(
         "gemini-3.5-flash-lite",
-        generation_config={"response_mime_type": "application/json", "temperature": 0.1},
+        generation_config={"response_mime_type": "application/json"},
     )
 
 gemini = get_gemini()
 
 # ─── AI Prompt ───────────────────────────────────────────────────────────────
-_PROMPT = """Kamu adalah kamus dwibahasa Inggris-Indonesia untuk penutur asli Indonesia. Untuk setiap item di bawah,
-kembalikan JSON array (urutan & jumlah sama dengan input).
+_PROMPT = """Kamu orang Indonesia yang jago bahasa Inggris dan lagi bantu teman belajar kosakata.
+Untuk setiap item di INPUT, kembalikan JSON array (urutan & jumlah sama dengan input).
 
-KONTEKS PENTING:
-- Jika field "phrase" pada input TIDAK kosong, gunakan kalimat itu sebagai KONTEKS untuk menentukan arti vocab yang paling tepat.
-- Jika field "phrase" pada input KOSONG, WAJIB buat sendiri 1 kalimat Inggris pendek yang jelas menunjukkan makna vocab.
+KONTEKS:
+- Jika field "phrase" pada input TIDAK kosong, pakai kalimat itu untuk menentukan arti vocab.
+- Jika field "phrase" pada input KOSONG, WAJIB buat sendiri 1 kalimat Inggris pendek.
 
-GAYA TERJEMAHAN (SANGAT PENTING):
-- Gunakan kata yang UMUM dan akrab di telinga orang Indonesia sehari-hari, seperti yang dipakai di percakapan, berita, atau media populer.
-- HINDARI kata kuno, sastra, terlalu baku, atau jarang dipakai (contoh: "tatkala", "gerangan", "bersua", "dwiwarna", "jemala").
-- HINDARI terjemahan kata per kata (harfiah) yang terdengar kaku atau seperti hasil mesin.
-- Jika tidak ada padanan satu kata yang natural, pakai frasa pendek yang lazim diucapkan orang.
-- Kata serapan yang sudah umum boleh dipakai (contoh: "efektif", "kritis"), tetapi jangan membuat kata serapan yang terdengar asing.
-- Sebelum menjawab, tanyakan pada diri sendiri: "Apakah orang Indonesia biasa akan mengucapkan ini?" Jika tidak, ganti.
+CARA MENERJEMAHKAN (PALING PENTING):
+- Bayangkan kamu menceritakan isi kalimat itu ke teman. Tulis seperti orang ngomong, bukan seperti buku pelajaran.
+- Tangkap maksudnya dulu, baru tulis ulang. Susunan kalimat boleh diubah, tidak perlu mengikuti urutan Inggrisnya.
+- Pakai bahasa sehari-hari: "nggak", "banget", "buat", "pas", "sama", "gara-gara" boleh. Jangan pakai "gue/lo".
+- Pendek dan ringan. Hindari "tersebut", "merupakan", "sebuah", "seorang", "sang", "secara" kalau bisa tanpa itu.
+- Untuk vocab, pilih kata yang benar-benar diucapkan orang, bukan padanan kamus. Boleh frasa pendek (keceplosan, ngos-ngosan, sempoyongan, kruk).
+- Santai tapi tetap AKURAT: siapa melakukan apa ke siapa tidak boleh terbalik, dan detail (jenis benda/hewan, keibuan vs kebapakan) harus tepat.
+
+CONTOH (KAKU = jangan begini, BAIK = begini):
+- She arrived at the finish line breathlessly.
+  KAKU: Dia tiba di garis finis dengan terengah-engah.
+  BAIK: Dia sampai di garis finis sambil [[ngos-ngosan]].
+- We are facing the inexorable rise of food prices everywhere.
+  KAKU: Kita sedang menghadapi kenaikan harga makanan yang tak terelakkan di mana-mana.
+  BAIK: Harga makanan di mana-mana terus naik dan [[nggak bisa dibendung]].
+- The mechanic clamped the metal pieces tightly together.
+  KAKU: Mekanik itu menjepit potongan-potongan logam tersebut dengan erat secara bersamaan.
+  BAIK: Montir itu [[menjepit]] potongan-potongan logam itu erat-erat jadi satu.
+- I only had a small breakfast, so I am feeling a bit peckish now.
+  BAIK: Tadi sarapanku cuma sedikit, jadi sekarang agak [[lapar]].
 
 FORMAT OUTPUT:
 [
@@ -114,41 +127,22 @@ FORMAT OUTPUT:
     "vocab": "sama seperti input",
     "part_of_speech": "Noun / Verb / Adjective / Adverb",
     "pronunciation_ipa": "/notasi IPA/",
-    "translation": "terjemahan vocab ke Bahasa Indonesia, 1-3 kata, paling umum dipakai dan sesuai konteks",
-    "phrase_en": "WAJIB DIISI. Salin SAMA PERSIS dari field phrase di input jika ada. Jika kosong, buat 1 kalimat Inggris yang: (1) memberikan konteks situasi yang cukup sehingga pembaca bisa menebak arti vocab dari clue sekitarnya, (2) TIDAK menjelaskan arti vocab secara langsung, (3) gunakan kata-kata sederhana di luar vocab itu sendiri.",
-    "phrase_id": "Terjemahan phrase_en ke Bahasa Indonesia yang NATURAL, seperti diucapkan penutur asli, bukan terjemahan harfiah. Gunakan kata yang sama dengan field translation. Bungkus terjemahan vocab dengan [[ ]] sesuai ATURAN PENANDA di bawah.",
+    "phrase_en": "WAJIB DIISI. Salin SAMA PERSIS dari field phrase di input jika ada. Jika kosong, buat 1 kalimat Inggris yang: (1) memberikan konteks situasi yang cukup sehingga pembaca bisa menebak arti vocab dari clue sekitarnya, (2) TIDAK menjelaskan arti vocab secara langsung, (3) gunakan kata-kata sederhana di luar vocab itu sendiri, (4) memuat vocab PERSIS seperti di input, bentuk katanya jangan diubah.",
+    "phrase_id": "Terjemahan santai dari phrase_en sesuai CARA MENERJEMAHKAN. Bungkus terjemahan vocab dengan [[ ]].",
     "bold_word": "Salin PERSIS isi [[ ]] dari phrase_id, tanpa tanda baca."
   }}
 ]
 
-ATURAN PENANDA [[ ]] (SANGAT PENTING, bagian ini yang akan ditebalkan di kartu):
-- Di phrase_id, bungkus dengan [[ ]] HANYA kata/frasa Indonesia yang menerjemahkan vocab itu sendiri, yaitu yang sejajar dengan vocab di kalimat Inggris. Tepat SATU pasang [[ ]].
-- Kata Inggris lain yang BUKAN vocab (misalnya "a bit", "very", "so", "too", "not") TIDAK ikut dibungkus, walaupun terjemahannya menempel di sebelah vocab.
-- JANGAN masukkan tanda baca (. , ! ?) ke dalam [[ ]].
-- Jika kata yang sama muncul lebih dari sekali di phrase_id, taruh [[ ]] hanya pada kemunculan yang menerjemahkan vocab.
-- Contoh 1:
-  vocab=peckish
-  phrase_en=I only had a small breakfast, so I am feeling a bit peckish now.
-  phrase_id=Tadi sarapan saya cuma sedikit, jadi sekarang saya merasa sedikit [[lapar]].
-  bold_word=lapar
-- Contoh 2:
-  vocab=disciples
-  phrase_en=The master taught wisdom to his disciples.
-  phrase_id=Sang guru mengajarkan kebijaksanaan kepada [[murid-muridnya]].
-  bold_word=murid-muridnya
-
-CONTOH TERJEMAHAN:
-- vocab=ephemeral → BURUK: "fana" / BAIK: "sementara", "hanya sebentar"
-- vocab=ubiquitous → BURUK: "serba hadir" / BAIK: "ada di mana-mana"
-- vocab=mundane → BURUK: "keduniawian" / BAIK: "biasa saja", "membosankan"
-- vocab=scrutinize → BURUK: "menelisik" / BAIK: "memeriksa dengan teliti"
+ATURAN PENANDA [[ ]] (bagian ini yang ditebalkan di kartu):
+- Bungkus HANYA kata/frasa yang menerjemahkan vocab itu sendiri. Tepat SATU pasang [[ ]].
+- Kata lain yang BUKAN vocab (misalnya "agak", "banget", "terlalu", "tidak" dari "a bit", "very", "too", "not") tidak ikut dibungkus.
+- Jangan masukkan tanda baca (. , ! ?) ke dalam [[ ]].
+- Jika kata yang sama muncul lebih dari sekali, taruh [[ ]] hanya pada yang menerjemahkan vocab.
 
 ATURAN WAJIB:
-- phrase_en  : WAJIB DIISI, tidak boleh kosong, tanpa [[ ]]
-- phrase_id  : WAJIB mengandung tepat satu pasang [[ ]]
-- bold_word  : sama persis dengan isi [[ ]] di phrase_id
-- JANGAN tambahkan tag HTML apapun
-- Output HANYA array JSON, tanpa teks tambahan apapun
+- phrase_en ditulis tanpa [[ ]].
+- JANGAN tambahkan tag HTML apa pun.
+- Output HANYA array JSON, tanpa teks tambahan.
 
 INPUT:
 {batch}"""
