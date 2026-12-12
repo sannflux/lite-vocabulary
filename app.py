@@ -539,7 +539,11 @@ def create_anki_tsv(notes: list[dict]) -> bytes:
 
 
 # ─── Session state ───────────────────────────────────────────────────────────
-st.session_state.setdefault("vocab_df", load_vocab().copy())
+# Load from Sheets only once per session. External edits are fetched with the
+# explicit Refresh button below; do not call load_vocab() inside setdefault,
+# because Python evaluates setdefault's default argument on every rerun.
+if "vocab_df" not in st.session_state:
+    st.session_state.vocab_df = load_vocab().copy()
 st.session_state.setdefault("csv_bytes", None)
 st.session_state.setdefault("preview_notes", [])
 st.session_state.setdefault("generation_failures", [])
@@ -547,7 +551,21 @@ st.session_state.setdefault("generation_accent", "British English (UK)")
 
 
 # ─── Header and metrics ──────────────────────────────────────────────────────
-st.title("📚 Vocab App")
+header_col, refresh_col = st.columns([5, 2])
+with header_col:
+    st.title("📚 Vocab App")
+with refresh_col:
+    st.write("")
+    if st.button("🔄 Refresh Sheets", use_container_width=True, help="Ambil ulang data terbaru dari Google Sheets."):
+        try:
+            load_vocab.clear()  # Bypass the 5-minute read cache.
+            st.session_state.vocab_df = load_vocab().copy()
+            st.toast("Data berhasil dimuat ulang dari Google Sheets.")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Gagal memuat ulang Google Sheets: {exc}")
+
+st.caption("Perubahan yang dibuat langsung di Google Sheets akan muncul setelah menekan **Refresh Sheets**.")
 
 df = st.session_state.vocab_df
 total = len(df)
@@ -651,7 +669,8 @@ with tab_vocab:
     st.subheader(f"Vocabulary ({total} words)")
     search = st.text_input("🔎 Search", "", key="vocab_search").strip()
     status_filter = st.radio(
-        "Tampilkan", ["New", "Done", "All"], horizontal=True, key="vocab_filter"
+        "Tampilkan", ["New", "Done", "All"], horizontal=True,
+        index=2, key="vocab_filter"
     )
 
     show_df = st.session_state.vocab_df.copy()
@@ -792,7 +811,9 @@ with tab_generate:
 
         if new_df.empty:
             st.warning(
-                "Tidak ada kata berstatus New. Tambahkan kata di tab Add atau reset status di Vocabulary."
+                "Tidak ada kata berstatus New. Tab Generate hanya menampilkan kata dengan status New. "
+                "Kata berstatus Done tetap terlihat di tab Vocabulary (pilih All). "
+                "Tambahkan kata baru atau reset status jika ingin membuat ulang kartunya."
             )
         else:
             st.subheader("Generate Anki Cards")
