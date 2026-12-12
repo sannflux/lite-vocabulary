@@ -1,488 +1,653 @@
-"""
-📚 Vocab App — Anki CSV Generator (Google Sheets edition)
+"""\
+📚 Vocab App — Anki TSV Generator (Google Sheets edition)
+
 Tabs: Add | Vocabulary | Generate
-Card: Front = Phrase (vocab bolded orange)
-      Back  = Phrase + dashed hr + POS + IPA + Indonesian sentence translation
-Output: Tab-separated .txt for Anki basic import
+Front: English example sentence with the target vocabulary highlighted in orange.
+Back: English sentence, dashed divider, POS, IPA, short meaning, Indonesian translation.
+Output: UTF-8 tab-separated .txt file for Anki Basic note type.
+
+Required Streamlit secrets:
+  GEMINI_API_KEY = "..."
+  SPREADSHEET_ID = "..."
+  [gcp_service_account]
+  ... service-account JSON fields ...
+
+Optional secret:
+  GEMINI_MODEL = "gemini-3.5-flash-lite"
 """
 
-import streamlit as st
-import pandas as pd
-import json, re, time, io, math
-import google.generativeai as genai
-import gspread
-from google.oauth2.service_account import Credentials
-from datetime import datetime
+from __future__ import annotations
 
-# ─── Page config ─────────────────────────────────────────────────────────────
+import html
+import json
+import re
+import time
+from datetime import datetime
+from typing import Any
+
+import gspread
+import pandas as pd
+import streamlit as st
+from google import genai
+from google.oauth2.service_account import Credentials
+
+
+# ─── Configuration ──────────────────────────────────────────────────────────
 st.set_page_config(page_title="📚 Vocab App", layout="centered", page_icon="📚")
 
-# ─── Secrets ─────────────────────────────────────────────────────────────────
+COLUMNS = ["vocab", "phrase", "status"]
+BATCH_SIZE = 10
+MAX_RETRIES = 3
+ORANGE = "#E67E22"
+
 try:
     GEMINI_API_KEY = st.secrets["GEMINI_API_KEY"]
     SPREADSHEET_ID = st.secrets["SPREADSHEET_ID"]
-    _GCP_INFO      = st.secrets["gcp_service_account"]
-except KeyError as e:
-    st.error(f"Missing secret: {e}. Check your .streamlit/secrets.toml")
+    GCP_INFO = st.secrets["gcp_service_account"]
+    MODEL_NAME = str(st.secrets.get("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+except Exception as exc:
+    st.error(f"Konfigurasi Secrets tidak lengkap atau tidak bisa dibaca: {exc}. Periksa `.streamlit/secrets.toml`.")
     st.stop()
 
-# ─── Google Sheets ────────────────────────────────────────────────────────────
+
+# ─── Google Sheets ───────────────────────────────────────────────────────────
 @st.cache_resource
 def get_sheet():
-    creds = Credentials.from_service_account_info(
-        dict(_GCP_INFO),
+    credentials = Credentials.from_service_account_info(
+        dict(GCP_INFO),
         scopes=[
             "https://www.googleapis.com/auth/spreadsheets",
             "https://www.googleapis.com/auth/drive",
         ],
     )
-    client = gspread.authorize(creds)
+    client = gspread.authorize(credentials)
     return client.open_by_key(SPREADSHEET_ID).worksheet("vocabulary")
+
+
+def _clean_vocab_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize the three app columns and remove duplicate vocabulary items."""
+    clean = df.reindex(columns=COLUMNS).copy()
+    for column in COLUMNS:
+        clean[column] = clean[column].fillna("").astype(str).str.strip()
+
+    clean["vocab"] = clean["vocab"].str.lower()
+    clean["status"] = clean["status"].str.title()
+    clean.loc[~clean["status"].isin(["New", "Done"]), "status"] = "New"
+    clean = clean[clean["vocab"].str.len() > 0].copy()
+    clean["_key"] = clean["vocab"].str.casefold()
+    clean = clean.drop_duplicates("_key", keep="last").drop(columns="_key")
+    return clean.sort_values("vocab", ignore_index=True)
 
 
 @st.cache_data(ttl=300)
 def load_vocab() -> pd.DataFrame:
     try:
         sheet = get_sheet()
-        rows  = sheet.get_all_records(default_blank="")
-    except Exception as e:
-        st.error(f"Could not load sheet: {e}")
+        headers = [str(value).strip().lower() for value in sheet.row_values(1)]
+
+        if not headers:
+            sheet.update([COLUMNS], "A1", value_input_option="RAW")
+        elif headers[:3] != COLUMNS:
+            raise ValueError(
+                "Header worksheet 'vocabulary' harus dimulai dengan kolom: "
+                "vocab, phrase, status. Data di worksheet tidak diubah."
+            )
+
+        rows = sheet.get_all_records(default_blank="")
+        if not rows:
+            return pd.DataFrame(columns=COLUMNS)
+        records_df = pd.DataFrame(rows)
+        records_df.columns = [str(column).strip().lower() for column in records_df.columns]
+        return _clean_vocab_df(records_df)
+    except Exception as exc:
+        st.error(f"Tidak bisa memuat Google Sheets: {exc}")
         st.stop()
 
-    if not rows:
-        return pd.DataFrame(columns=["vocab", "phrase", "status"])
 
-    df = pd.DataFrame(rows).astype(str)
-    for col, default in [("vocab", ""), ("phrase", ""), ("status", "New")]:
-        if col not in df.columns:
-            df[col] = default
-        df[col] = df[col].fillna(default).replace("nan", default)
-
-    df = (
-        df[["vocab", "phrase", "status"]]
-        .pipe(lambda d: d[d["vocab"].str.strip().str.len() > 0])
-        .sort_values("vocab", ignore_index=True)
-    )
-    return df
-
-
-def save_vocab(df: pd.DataFrame):
-    clean = (
-        df[["vocab", "phrase", "status"]]
-        .copy()
-        .pipe(lambda d: d[d["vocab"].astype(str).str.strip().str.len() > 0])
-        .drop_duplicates("vocab", keep="last")
-        .fillna("")
-    )
+def save_vocab(df: pd.DataFrame) -> pd.DataFrame:
+    """Save only A:C; preserve unrelated columns and clear obsolete rows safely."""
+    clean = _clean_vocab_df(df)
     sheet = get_sheet()
-    sheet.clear()
-    data = [clean.columns.tolist()] + clean.astype(str).values.tolist()
-    sheet.update(data, value_input_option="RAW")
-    load_vocab.clear()
+    old_last_row = len(sheet.get("A:C"))
+    values = [COLUMNS] + clean.astype(str).values.tolist()
+    target_rows = max(old_last_row, len(values))
+    # Grow the worksheet if the vocabulary outgrows the default row capacity.
+    if target_rows > sheet.row_count:
+        sheet.resize(rows=target_rows)
+    # Empty strings clear obsolete cells in the same API request.
+    values.extend([["", "", ""] for _ in range(target_rows - len(values))])
+    try:
+        sheet.update(values, "A1", value_input_option="RAW")
+    finally:
+        # Avoid stale cached data if a write fails or partially reaches Google.
+        load_vocab.clear()
+    return clean
 
 
 # ─── Gemini ──────────────────────────────────────────────────────────────────
 @st.cache_resource
-def get_gemini():
-    genai.configure(api_key=GEMINI_API_KEY)
-    return genai.GenerativeModel(
-        "gemini-3.5-flash-lite",
-        generation_config={"response_mime_type": "application/json"},
-    )
-
-gemini = get_gemini()
-
-# ─── AI Prompt ───────────────────────────────────────────────────────────────
-_PROMPT = """Kamu orang Indonesia yang jago bahasa Inggris dan lagi bantu teman belajar kosakata.
-Untuk setiap item di INPUT, kembalikan JSON array (urutan & jumlah sama dengan input).
-
-KONTEKS:
-- Jika field "phrase" pada input TIDAK kosong, pakai kalimat itu untuk menentukan arti vocab.
-- Jika field "phrase" pada input KOSONG, WAJIB buat sendiri 1 kalimat Inggris pendek.
-
-CARA MENERJEMAHKAN (PALING PENTING):
-- Bayangkan kamu menceritakan isi kalimat itu ke teman. Tulis seperti orang ngomong, bukan seperti buku pelajaran.
-- Tangkap maksudnya dulu, baru tulis ulang. Susunan kalimat boleh diubah, tidak perlu mengikuti urutan Inggrisnya.
-- Pakai bahasa sehari-hari: "nggak", "banget", "buat", "pas", "sama", "gara-gara" boleh. Jangan pakai "gue/lo".
-- Pendek dan ringan. Hindari "tersebut", "merupakan", "sebuah", "seorang", "sang", "secara" kalau bisa tanpa itu.
-- Untuk vocab, pilih kata yang benar-benar diucapkan orang, bukan padanan kamus. Boleh frasa pendek (keceplosan, ngos-ngosan, sempoyongan, kruk).
-- Santai tapi tetap AKURAT: siapa melakukan apa ke siapa tidak boleh terbalik, dan detail (jenis benda/hewan, keibuan vs kebapakan) harus tepat.
-
-CONTOH (KAKU = jangan begini, BAIK = begini):
-- She arrived at the finish line breathlessly.
-  KAKU: Dia tiba di garis finis dengan terengah-engah.
-  BAIK: Dia sampai di garis finis sambil [[ngos-ngosan]].
-- We are facing the inexorable rise of food prices everywhere.
-  KAKU: Kita sedang menghadapi kenaikan harga makanan yang tak terelakkan di mana-mana.
-  BAIK: Harga makanan di mana-mana terus naik dan [[nggak bisa dibendung]].
-- The mechanic clamped the metal pieces tightly together.
-  KAKU: Mekanik itu menjepit potongan-potongan logam tersebut dengan erat secara bersamaan.
-  BAIK: Montir itu [[menjepit]] potongan-potongan logam itu erat-erat jadi satu.
-- I only had a small breakfast, so I am feeling a bit peckish now.
-  BAIK: Tadi sarapanku cuma sedikit, jadi sekarang agak [[lapar]].
-
-FORMAT OUTPUT:
-[
-  {{
-    "vocab": "sama seperti input",
-    "part_of_speech": "Noun / Verb / Adjective / Adverb",
-    "pronunciation_ipa": "/notasi IPA/",
-    "phrase_en": "WAJIB DIISI. Salin SAMA PERSIS dari field phrase di input jika ada. Jika kosong, buat 1 kalimat Inggris yang: (1) memberikan konteks situasi yang cukup sehingga pembaca bisa menebak arti vocab dari clue sekitarnya, (2) TIDAK menjelaskan arti vocab secara langsung, (3) gunakan kata-kata sederhana di luar vocab itu sendiri, (4) memuat vocab PERSIS seperti di input, bentuk katanya jangan diubah.",
-    "phrase_id": "Terjemahan santai dari phrase_en sesuai CARA MENERJEMAHKAN. Bungkus terjemahan vocab dengan [[ ]].",
-    "bold_word": "Salin PERSIS isi [[ ]] dari phrase_id, tanpa tanda baca."
-  }}
-]
-
-ATURAN PENANDA [[ ]] (bagian ini yang ditebalkan di kartu):
-- Bungkus HANYA kata/frasa yang menerjemahkan vocab itu sendiri. Tepat SATU pasang [[ ]].
-- Kata lain yang BUKAN vocab (misalnya "agak", "banget", "terlalu", "tidak" dari "a bit", "very", "too", "not") tidak ikut dibungkus.
-- Jangan masukkan tanda baca (. , ! ?) ke dalam [[ ]].
-- Jika kata yang sama muncul lebih dari sekali, taruh [[ ]] hanya pada yang menerjemahkan vocab.
-
-ATURAN WAJIB:
-- phrase_en ditulis tanpa [[ ]].
-- JANGAN tambahkan tag HTML apa pun.
-- Output HANYA array JSON, tanpa teks tambahan.
-
-INPUT:
-{batch}"""
+def get_gemini_client():
+    return genai.Client(api_key=GEMINI_API_KEY)
 
 
+gemini_client = get_gemini_client()
 
-def _parse_json(text: str):
-    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
+
+# ─── AI instructions and validation ──────────────────────────────────────────
+_PROMPT = """Kamu adalah kamus Inggris–Indonesia yang teliti untuk penutur asli Indonesia.
+Buat SATU hasil untuk setiap item input. Jangan menambah atau menghilangkan item.
+
+KETEPATAN MAKNA:
+- Gunakan phrase sebagai konteks untuk menentukan arti vocab.
+- Jika phrase kosong, buat satu kalimat Inggris pendek dengan konteks yang cukup.
+- Jangan mengarang arti untuk kata yang tidak dikenali, kemungkinan salah eja, nama diri,
+  atau istilah yang konteksnya tidak cukup. Tandai needs_review=true dan jelaskan alasannya.
+- Jangan menyimpulkan makna hanya dari kemiripan ejaan.
+- Gunakan terjemahan Indonesia yang lazim, natural, dan sesuai konteks; hindari bahasa kuno
+  atau terlalu baku. Gunakan frasa pendek jika satu kata tidak cukup.
+
+PRONUNCIATION:
+- Gunakan IPA sesuai aksen yang diminta: {accent}.
+- Jangan mencampur simbol atau pelafalan British dan American dalam satu hasil.
+
+PART OF SPEECH:
+- Berikan kelas kata yang paling tepat.
+- Untuk ungkapan, gunakan label yang informatif seperti Phrasal Verb, Idiom, atau Expression
+  bila lebih tepat daripada sekadar Verb atau Noun.
+
+ATURAN phrase_id:
+- Terjemahkan phrase_en secara natural, bukan kata demi kata.
+- Gunakan padanan vocab yang sama dengan field translation.
+- Bungkus HANYA satu kata/frasa Indonesia yang menerjemahkan vocab dengan [[ ]] dan [[ ]].
+- Tepat SATU pasang penanda. Jangan masukkan tanda baca ke dalam penanda.
+- Jika kata yang sama muncul dua kali, tandai hanya kemunculan yang menerjemahkan vocab.
+
+FORMAT FIELD:
+- vocab: salin persis dari input.
+- part_of_speech: kelas kata.
+- pronunciation_ipa: notasi IPA.
+- translation: arti utama dalam Bahasa Indonesia, sekitar 1–4 kata.
+- phrase_en: salin phrase input secara persis bila tidak kosong; jika kosong, buat contoh baru.
+- phrase_id: terjemahan natural dari phrase_en dengan tepat satu pasang [[ ]].
+- bold_word: isi penanda [[ ]] tanpa tanda kurung siku.
+- needs_review: true jika ejaan, identitas kata, atau maknanya tidak cukup pasti; selain itu false.
+- review_note: alasan singkat jika needs_review=true; selain itu string kosong.
+
+Jangan sertakan HTML, Markdown, atau komentar di luar JSON.
+
+INPUT JSON:
+{batch}
+"""
+
+
+def _parse_json(text: str | None) -> Any:
+    if not text:
+        return None
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip(), flags=re.I)
     try:
-        return json.loads(text)
-    except Exception:
-        m = re.search(r"\[.*\]", text, re.DOTALL)
-        if m:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("[")
+        end = cleaned.rfind("]")
+        if start >= 0 and end > start:
             try:
-                return json.loads(m.group(0))
-            except Exception:
-                pass
+                return json.loads(cleaned[start : end + 1])
+            except json.JSONDecodeError:
+                return None
     return None
 
 
-def generate_cards(vocab_phrase_list: list, batch_size: int = 10) -> list:
-    all_data = []
-    batches  = [vocab_phrase_list[i : i + batch_size] for i in range(0, len(vocab_phrase_list), batch_size)]
-    prog     = st.progress(0.0)
-    status   = st.empty()
+def _normal_key(value: Any) -> str:
+    return str(value or "").strip().casefold()
 
-    for idx, batch in enumerate(batches):
-        words = ", ".join(v[0] for v in batch)
-        status.info(f"⏳ Batch {idx + 1} / {len(batches)} — {words}")
 
-        batch_dicts = [{"vocab": v[0], "phrase": v[1]} for v in batch]
-        prompt      = _PROMPT.format(batch=json.dumps(batch_dicts, ensure_ascii=False))
-        success     = False
+def _as_bool(value: Any) -> bool:
+    """Interpret JSON booleans safely; bool("false") must not become True."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().casefold() in {"true", "1", "yes", "ya"}
+    return False
 
-        for attempt in range(3):
+
+def _validate_batch(parsed: Any, batch: list[dict[str, str]]) -> tuple[list[dict], list[dict]]:
+    """Validate each returned note independently; invalid notes remain New."""
+    if not isinstance(parsed, list):
+        raise ValueError("Respons Gemini bukan JSON array.")
+    if len(parsed) != len(batch):
+        raise ValueError(f"Jumlah hasil tidak sesuai (input {len(batch)}, hasil {len(parsed)}).")
+
+    expected = {_normal_key(item["vocab"]): item for item in batch}
+    if len(expected) != len(batch):
+        raise ValueError("Daftar input berisi vocabulary duplikat.")
+
+    received: set[str] = set()
+    successful: list[dict] = []
+    flagged: list[dict] = []
+
+    def reject(source: dict[str, str], reason: str) -> None:
+        flagged.append({"vocab": source["vocab"], "phrase": source["phrase"], "reason": reason})
+
+    required = ["part_of_speech", "pronunciation_ipa", "translation", "phrase_en", "phrase_id"]
+    for raw in parsed:
+        if not isinstance(raw, dict):
+            raise ValueError("Ada item hasil yang bukan objek JSON.")
+        key = _normal_key(raw.get("vocab"))
+        if key not in expected:
+            raise ValueError(f"Gemini mengembalikan vocab yang tidak diminta: {raw.get('vocab')!r}.")
+        if key in received:
+            raise ValueError(f"Gemini menggandakan hasil untuk: {raw.get('vocab')}.")
+        received.add(key)
+
+        source = expected[key]
+        item = dict(raw)
+        item["vocab"] = source["vocab"]
+        if _as_bool(item.get("needs_review", False)):
+            reject(source, str(item.get("review_note") or "AI menandai kata ini perlu diperiksa."))
+            continue
+
+        missing = [field for field in required if not str(item.get(field, "")).strip()]
+        if missing:
+            reject(source, "Field wajib kosong: " + ", ".join(missing))
+            continue
+
+        phrase_en = str(item["phrase_en"]).strip()
+        if source["phrase"]:
+            phrase_en = source["phrase"]  # Preserve the user's exact example.
+        if not _find_vocab_match(phrase_en, source["vocab"]):
+            reject(source, "Vocabulary tidak ditemukan sebagai kata/frasa utuh di kalimat Inggris.")
+            continue
+
+        ipa = str(item["pronunciation_ipa"]).strip()
+        if not re.fullmatch(r"/[^/\r\n]+/", ipa):
+            reject(source, "Format IPA tidak valid; gunakan notasi di antara garis miring, misalnya /ˈwɜːd/.")
+            continue
+
+        phrase_id = str(item["phrase_id"]).strip()
+        markers = list(re.finditer(r"\[\[(.+?)\]\]", phrase_id, flags=re.S))
+        if phrase_id.count("[[") != 1 or phrase_id.count("]]" ) != 1 or len(markers) != 1:
+            reject(source, "Terjemahan harus memiliki tepat satu pasang penanda [[ ]].")
+            continue
+        marked_word = markers[0].group(1).strip()
+        if not marked_word.strip(_EDGE) or len(marked_word.split()) > 6:
+            reject(source, "Penanda terjemahan kosong atau terlalu panjang.")
+            continue
+
+        item["bold_word"] = marked_word
+        item["phrase_id"] = phrase_id
+        item["phrase_en"] = phrase_en
+        item["phrase"] = phrase_en
+        item["part_of_speech"] = str(item["part_of_speech"]).strip()
+        item["pronunciation_ipa"] = ipa
+        item["translation"] = str(item["translation"]).strip()
+        successful.append(item)
+
+    if received != set(expected):
+        missing = sorted(set(expected) - received)
+        raise ValueError("Hasil tidak memuat semua vocab: " + ", ".join(missing))
+
+    order = {_normal_key(item["vocab"]): index for index, item in enumerate(batch)}
+    successful.sort(key=lambda item: order[_normal_key(item["vocab"])])
+    flagged.sort(key=lambda item: order[_normal_key(item["vocab"])])
+    return successful, flagged
+
+
+
+def generate_cards(
+    vocab_phrase_list: list[list[str]],
+    ipa_accent: str,
+    batch_size: int = BATCH_SIZE,
+) -> dict[str, list[dict]]:
+    """Generate only validated cards. Failed/review items remain New in the sheet."""
+    result: dict[str, list[dict]] = {"success": [], "failed": []}
+    batches = [
+        vocab_phrase_list[index : index + batch_size]
+        for index in range(0, len(vocab_phrase_list), batch_size)
+    ]
+    progress = st.progress(0.0)
+    status = st.empty()
+
+    for batch_index, batch_values in enumerate(batches):
+        batch = [
+            {"vocab": str(word).strip(), "phrase": str(phrase or "").strip()}
+            for word, phrase in batch_values
+        ]
+        names = ", ".join(item["vocab"] for item in batch)
+        status.info(f"⏳ Batch {batch_index + 1}/{len(batches)} — {names}")
+        prompt = _PROMPT.format(
+            accent=ipa_accent,
+            batch=json.dumps(batch, ensure_ascii=False),
+        )
+
+        validated = False
+        last_error = "Gemini tidak mengembalikan hasil yang valid."
+        for attempt in range(MAX_RETRIES):
             try:
-                resp   = gemini.generate_content(prompt)
-                parsed = _parse_json(resp.text)
-                if isinstance(parsed, list) and parsed:
-                    phrase_map = {item["vocab"]: item["phrase"] for item in batch_dicts}
-                    for item in parsed:
-                        original_phrase = phrase_map.get(item.get("vocab", ""), "")
-                        # Pakai phrase dari input jika ada, fallback ke phrase_en buatan Gemini
-                        item["phrase"] = original_phrase if original_phrase else _plain(item.get("phrase_en", ""))
-                    all_data.extend(parsed)
-                    success = True
-                    break
+                response = gemini_client.models.generate_content(
+                    model=MODEL_NAME,
+                    contents=prompt,
+                    config={
+                        "response_mime_type": "application/json",
+                        "max_output_tokens": 8192,
+                    },
+                )
+                parsed = _parse_json(getattr(response, "text", None))
+                good_items, flagged_items = _validate_batch(parsed, batch)
+                result["success"].extend(good_items)
+                result["failed"].extend(flagged_items)
+                validated = True
+                break
             except Exception as exc:
-                wait = 15 + attempt * 5 if "429" in str(exc) else 2
-                time.sleep(wait)
+                last_error = str(exc).splitlines()[0][:240] or last_error
+                error_text = str(exc).lower()
+                is_rate_limit = any(token in error_text for token in ("429", "resource_exhausted", "quota"))
+                if attempt < MAX_RETRIES - 1:
+                    time.sleep((15 + attempt * 10) if is_rate_limit else 2)
 
-        if not success:
-            for item in batch_dicts:
-                all_data.append({
+        if not validated:
+            for item in batch:
+                result["failed"].append({
                     "vocab": item["vocab"],
                     "phrase": item["phrase"],
-                    "part_of_speech": "",
-                    "pronunciation_ipa": "",
-                    "phrase_id": "",
+                    "reason": f"Gagal diproses setelah {MAX_RETRIES} percobaan. {last_error}",
                 })
 
-        prog.progress((idx + 1) / len(batches))
-        if idx < len(batches) - 1:
+        progress.progress((batch_index + 1) / max(1, len(batches)))
+        if batch_index < len(batches) - 1:
             time.sleep(1)
 
-    prog.empty()
+    progress.empty()
     status.empty()
-    return all_data
+    return result
 
 
-# ─── Build HTML card sides ────────────────────────────────────────────────────
-_MARK_RE = re.compile(r"\[\[(.+?)\]\]", re.DOTALL)   # [[kata]] dari Gemini
-_EDGE    = " \t\n.,;:!?\"'“”‘’()…—"                    # spasi & tanda baca: jangan ikut di-bold
+# ─── Build safe Anki HTML ────────────────────────────────────────────────────
+_MARK_RE = re.compile(r"\[\[(.+?)\]\]", re.S)
+_EDGE = " \t\n.,;:!?\"'“”‘’()…—"
 
 
-def _unmark(text: str) -> str:
-    """Hapus penanda [[ ]] (spasi di sekitarnya tetap)."""
-    return re.sub(r"\[\[|\]\]", "", text or "")
+def _word_inflections(word: str) -> set[str]:
+    """Return conservative common inflections of a single English word."""
+    word = (word or "").strip()
+    if not word:
+        return set()
+    forms = {word}
+    forms.update(word + suffix for suffix in ("s", "es", "ed", "ing", "er", "est", "ly"))
+    if len(word) > 1 and word.endswith("e"):
+        stem = word[:-1]
+        forms.update(stem + suffix for suffix in ("d", "r", "ing", "able"))
+    if len(word) > 1 and word.endswith("y"):
+        stem = word[:-1]
+        forms.update(stem + suffix for suffix in ("ies", "ied", "ier", "iest"))
+    if len(word) > 2 and word[-1].isalpha() and word[-1] not in "aeiouwxy" and word[-2] in "aeiou":
+        doubled = word + word[-1]
+        forms.update(doubled + suffix for suffix in ("ed", "ing", "er", "est"))
+    return forms
 
 
-def _plain(text: str) -> str:
-    """Teks polos: tanpa penanda [[ ]] dan tanpa tag <b>."""
-    return _unmark(re.sub(r"</?b>", "", text or "")).strip()
+def _find_vocab_match(text: str, vocab: str):
+    """Find exact vocabulary or conservative inflection; never match inside a word."""
+    text = text or ""
+    vocab = (vocab or "").strip()
+    if not text or not vocab:
+        return None
+    parts = vocab.split()
+    exact_core = r"\s+".join(re.escape(part) for part in parts)
+    exact = re.search(rf"(?<!\w){exact_core}(?!\w)", text, flags=re.I)
+    if exact:
+        return exact
+
+    if len(parts) == 1:
+        patterns = [re.escape(form) for form in _word_inflections(parts[0])]
+    else:
+        # For expressions, permit grammatical inflection of the first or last word.
+        patterns = []
+        for index in {0, len(parts) - 1}:
+            for form in _word_inflections(parts[index]):
+                changed = parts.copy()
+                changed[index] = form
+                patterns.append(r"\s+".join(re.escape(part) for part in changed))
+
+    for pattern in sorted(set(patterns), key=len, reverse=True):
+        match = re.search(rf"(?<!\w){pattern}(?!\w)", text, flags=re.I)
+        if match:
+            return match
+    return None
 
 
-def _bold_vocab(phrase: str, vocab: str) -> str:
-    """Wrap vocab word in phrase with <b> tag. Tries exact match first,
-    then falls back to prefix match to handle inflected forms (perish→perished)."""
-    # 1) Exact word-boundary match
-    result, count = re.subn(rf'(?i)\b({re.escape(vocab)})\b', r'<b>\1</b>', phrase, count=1)
-    if count:
-        return result
-    # 2) Prefix match: vocab as prefix of a longer word (perish → perished/perishes)
-    result, count = re.subn(rf'(?i)\b({re.escape(vocab)}\w*)', r'<b>\1</b>', phrase, count=1)
-    if count:
-        return result
-    return phrase
+def _highlight_html(text: str, start: int, end: int) -> str:
+    safe_before = html.escape(text[:start])
+    safe_word = html.escape(text[start:end])
+    safe_after = html.escape(text[end:])
+    return (
+        f'{safe_before}<b><span style="color:{ORANGE};">{safe_word}</span></b>{safe_after}'
+    )
 
 
 def build_front(note: dict) -> str:
-    vocab  = note.get("vocab", "").strip()
-    phrase = note.get("phrase", "").strip()
-    # Only bold the vocab word inside the sentence
-    if phrase:
-        return _bold_vocab(phrase, vocab)
-    return f"<b>{vocab}</b>"
+    vocab = str(note.get("vocab", "")).strip()
+    phrase = str(note.get("phrase") or note.get("phrase_en") or "").strip()
+    if not phrase:
+        phrase = vocab
+    match = _find_vocab_match(phrase, vocab)
+    if match:
+        return _highlight_html(phrase, match.start(), match.end())
+    return html.escape(phrase)
 
 
-def _rel_pos(phrase: str, vocab: str):
-    """Posisi relatif (0..1) vocab di kalimat Inggris. Dipakai untuk memilih
-    kemunculan yang benar kalau sebuah kata muncul dua kali di kalimat Indonesia."""
-    phrase, vocab = (phrase or "").strip(), (vocab or "").strip()
-    if not phrase or not vocab:
-        return None
-    m = re.search(rf"(?i)\b{re.escape(vocab)}\w*", phrase)
-    return m.start() / len(phrase) if m else None
-
-
-def _bold_translation(phrase_id: str, bold_word: str = "", hint=None) -> str:
-    """Kalimat Indonesia (HTML) dengan terjemahan vocab dibungkus <b>.
-
-    1) Utama: Gemini menandai kata itu sendiri dengan [[ ]], jadi posisinya pasti
-       (tidak ada tebak-tebakan kalau kata yang sama muncul dua kali).
-    2) Cadangan (penanda tidak ada): cari bold_word sebagai KATA UTUH, tidak pernah
-       di tengah kata lain. Kalau muncul >1 kali, ambil yang paling dekat dengan posisi
-       vocab di kalimat Inggris (hint).
-    Tanda baca & spasi tidak pernah ikut di-bold. Kalau tidak ketemu: tanpa bold
-    (lebih baik tanpa bold daripada bold yang salah).
-    """
-    text = re.sub(r"</?b>", "", phrase_id or "").strip()
+def _bold_translation(phrase_id: str, bold_word: str = "") -> str:
+    """Escape all AI text and bold only the single phrase marked with [[ ]]."""
+    text = str(phrase_id or "").strip()
     if not text:
         return ""
 
-    # 1) [[ ]] marker
-    marks  = [m for m in _MARK_RE.finditer(text) if len(m.group(1).split()) <= 6]
-    bolded = False
-    if marks:
-        out, last = [], 0
-        for m in marks:
-            inner = m.group(1)
-            core  = inner.strip(_EDGE)
-            out.append(_unmark(text[last:m.start()]))
-            if core:
-                lead  = inner[: len(inner) - len(inner.lstrip(_EDGE))]
-                trail = inner[len(lead) + len(core):]
-                out.append(f"{lead}<b>{core}</b>{trail}")
-                bolded = True
-            else:
-                out.append(inner)
-            last = m.end()
-        out.append(_unmark(text[last:]))
-        if bolded:
-            return "".join(out)
+    markers = list(_MARK_RE.finditer(text))
+    if len(markers) == 1:
+        marker = markers[0]
+        inner = marker.group(1)
+        core = inner.strip(_EDGE)
+        if core:
+            leading = inner[: len(inner) - len(inner.lstrip(_EDGE))]
+            trailing = inner[len(leading) + len(core) :]
+            before = html.escape(text[: marker.start()])
+            middle = (
+                html.escape(leading)
+                + f'<b><span style="color:{ORANGE};">{html.escape(core)}</span></b>'
+                + html.escape(trailing)
+            )
+            after = html.escape(text[marker.end() :])
+            return before + middle + after
 
-    # 2) Fallback: bold_word sebagai kata utuh
-    text = _unmark(text)
-    word = _plain(bold_word).strip(_EDGE)
-    if not word:
-        return text
-    esc  = re.escape(word)
-    hits = []
-    for pat in (rf"(?<!\w){esc}(?!\w)", rf"(?<!\w){esc}nya(?!\w)"):
-        hits = list(re.finditer(pat, text, flags=re.I))
-        if hits:
-            break
-    if not hits:
-        return text
-    best = hits[0]
-    if len(hits) > 1 and hint is not None:
-        best = min(hits, key=lambda h: abs(h.start() / len(text) - hint))
-    return f"{text[:best.start()]}<b>{best.group(0)}</b>{text[best.end():]}"
+    # Fallback: exact phrase match only; safer to leave unbolded than guess.
+    plain = text.replace("[[", "").replace("]]", "")
+    word = str(bold_word or "").strip(_EDGE)
+    if word:
+        match = re.search(rf"(?<!\w){re.escape(word)}(?!\w)", plain, flags=re.I)
+        if match:
+            return _highlight_html(plain, match.start(), match.end())
+    return html.escape(plain)
 
 
 def _back_sentence(note: dict) -> str:
-    """Kalimat Indonesia untuk sisi belakang kartu, dengan bold yang benar."""
-    return _bold_translation(
-        note.get("phrase_id", ""),
-        note.get("bold_word", ""),
-        _rel_pos(note.get("phrase", ""), note.get("vocab", "")),
-    )
+    return _bold_translation(note.get("phrase_id", ""), note.get("bold_word", ""))
 
 
-def _bold_missing(notes: list) -> list:
-    """Vocab yang kalimat Indonesia-nya TIDAK punya kata ter-bold sama sekali."""
+def _bold_missing(notes: list[dict]) -> list[str]:
+    missing = []
+    for note in notes:
+        sentence = _back_sentence(note)
+        if "<b><span" not in sentence:
+            missing.append(str(note.get("vocab", "?")))
+    return missing
+
+
+def _front_missing(notes: list[dict]) -> list[str]:
     return [
-        n.get("vocab", "?")
-        for n in notes
-        if n.get("phrase_id", "").strip() and "<b>" not in _back_sentence(n)
+        str(note.get("vocab", "?"))
+        for note in notes
+        if not _find_vocab_match(
+            str(note.get("phrase") or note.get("phrase_en") or ""),
+            str(note.get("vocab", "")),
+        )
     ]
 
 
-def _md(html: str) -> str:
-    """<b>x</b> → **x** untuk preview di st.markdown."""
-    return re.sub(r"</?b>", "**", html or "")
-
-
 def build_back(note: dict) -> str:
-    pos = note.get("part_of_speech", "").strip()
-    ipa = note.get("pronunciation_ipa", "").strip()
+    phrase = str(note.get("phrase") or note.get("phrase_en") or "").strip()
+    pos = str(note.get("part_of_speech", "")).strip()
+    ipa = str(note.get("pronunciation_ipa", "")).strip()
+    meaning = str(note.get("translation", "")).strip()
+    translated_sentence = _back_sentence(note)
 
-    if pos and ipa:
-        meta = f"<b>{pos}</b>. {ipa}"
-    elif pos:
-        meta = f"<b>{pos}</b>"
-    else:
-        meta = ipa
+    parts: list[str] = []
+    if phrase:
+        parts.append(html.escape(phrase))
+    parts.append('<hr style="border:0;border-top:1px dashed #999;">')
 
-    phrase_id_html = _back_sentence(note)
-
-    parts = []
+    meta = " · ".join(part for part in [pos, ipa] if part)
     if meta:
-        parts.append(meta)
-    if phrase_id_html:
-        parts.append(f"<br>{phrase_id_html}")
-
+        parts.append(f"<b>{html.escape(meta)}</b>")
+    if meaning:
+        parts.append(f"<b>Meaning:</b> {html.escape(meaning)}")
+    if translated_sentence:
+        parts.append(translated_sentence)
     return "<br>".join(parts)
 
 
-# ─── Create Anki tab-separated CSV ───────────────────────────────────────────
-def create_anki_csv(notes: list) -> bytes:
+def create_anki_tsv(notes: list[dict]) -> bytes:
     lines = ["#separator:tab", "#html:true", "#columns:Front\tBack"]
     for note in notes:
-        front = build_front(note).replace("\n", "").replace("\t", " ")
-        back  = build_back(note).replace("\n", "").replace("\t", " ")
+        front = build_front(note).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        back = build_back(note).replace("\r", " ").replace("\n", " ").replace("\t", " ")
         lines.append(f"{front}\t{back}")
-    return "\n".join(lines).encode("utf-8")
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-# ─── Session state ────────────────────────────────────────────────────────────
-st.session_state.setdefault("vocab_df",      load_vocab().copy())
-st.session_state.setdefault("csv_bytes",     None)
+# ─── Session state ───────────────────────────────────────────────────────────
+st.session_state.setdefault("vocab_df", load_vocab().copy())
+st.session_state.setdefault("csv_bytes", None)
 st.session_state.setdefault("preview_notes", [])
+st.session_state.setdefault("generation_failures", [])
+st.session_state.setdefault("generation_accent", "British English (UK)")
 
-# ─── Header ───────────────────────────────────────────────────────────────────
+
+# ─── Header and metrics ──────────────────────────────────────────────────────
 st.title("📚 Vocab App")
 
-df      = st.session_state.vocab_df
-total   = len(df)
-new_ct  = int((df["status"] == "New").sum())
-done_ct = int((df["status"] == "Done").sum())
+df = st.session_state.vocab_df
+total = len(df)
+new_count = int((df["status"] == "New").sum())
+done_count = int((df["status"] == "Done").sum())
 
-m1, m2, m3 = st.columns(3)
-m1.metric("Total",  total)
-m2.metric("New ✨",  new_ct)
-m3.metric("Done ✅", done_ct)
+metric1, metric2, metric3 = st.columns(3)
+metric1.metric("Total", total)
+metric2.metric("New ✨", new_count)
+metric3.metric("Done ✅", done_count)
 
-# ─── Tabs ─────────────────────────────────────────────────────────────────────
-tab_add, tab_vocab, tab_gen = st.tabs([
-    "➕ Add",
-    f"📖 Vocabulary ({total})",
-    f"📇 Generate ({new_ct} New)",
-])
+tab_add, tab_vocab, tab_generate = st.tabs(
+    ["➕ Add", f"📖 Vocabulary ({total})", f"📇 Generate ({new_count} New)"]
+)
 
-# ══════════════════════════════════════════════════════════════
-#  TAB 1 — ADD
-# ══════════════════════════════════════════════════════════════
+
+# ═════════════════════════════════════════════════════════════════════════════
+# TAB 1 — ADD
+# ═════════════════════════════════════════════════════════════════════════════
 with tab_add:
     st.subheader("Add a word")
-
-    v_in = st.text_input("Word", placeholder="e.g. submersible", key="t1_vocab")
-    p_in = st.text_input(
+    word_input = st.text_input("Word", placeholder="e.g. submersible", key="add_word")
+    phrase_input = st.text_input(
         "Example sentence (optional)",
         placeholder="A submersible can explore the deep ocean floor.",
-        key="t1_phrase",
+        key="add_phrase",
     )
 
     if st.button("💾 Save", type="primary", use_container_width=True):
-        v = v_in.strip().lower()
-        p = p_in.strip()
-        if not v:
-            st.error("Please enter a word.")
-        elif (st.session_state.vocab_df["vocab"] == v).any():
-            st.warning(f"'{v}' already exists.")
+        word = word_input.strip().lower()
+        phrase = phrase_input.strip()
+        existing = {_normal_key(value) for value in st.session_state.vocab_df["vocab"]}
+        if not word:
+            st.error("Masukkan vocabulary terlebih dahulu.")
+        elif _normal_key(word) in existing:
+            st.warning(f"'{word}' sudah ada.")
         else:
-            row = pd.DataFrame([{"vocab": v, "phrase": p, "status": "New"}])
-            st.session_state.vocab_df = pd.concat(
-                [st.session_state.vocab_df, row], ignore_index=True
+            updated = pd.concat(
+                [st.session_state.vocab_df, pd.DataFrame([{"vocab": word, "phrase": phrase, "status": "New"}])],
+                ignore_index=True,
             )
-            save_vocab(st.session_state.vocab_df)
-            st.success(f"✅ '{v}' saved!")
-            st.rerun()
+            try:
+                st.session_state.vocab_df = save_vocab(updated)
+                st.success(f"'{word}' berhasil disimpan.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Gagal menyimpan ke Google Sheets: {exc}")
 
     st.divider()
     st.subheader("Bulk add")
-    st.caption("Satu kata per baris. Atau: `kata, kalimat contoh`")
-
+    st.caption("Satu kata per baris, atau gunakan format: `kata, kalimat contoh`.")
     bulk_text = st.text_area(
         "Words",
         height=150,
         placeholder="apple\nsubmersible, A submersible can explore the deep ocean floor.\nephemeral",
-        key="t1_bulk",
+        key="bulk_words",
         label_visibility="collapsed",
     )
 
     if st.button("➕ Add All", use_container_width=True):
-        added, skipped, new_rows = 0, 0, []
-        for line in bulk_text.strip().splitlines():
+        existing = {_normal_key(value) for value in st.session_state.vocab_df["vocab"]}
+        seen = set(existing)
+        new_rows: list[dict[str, str]] = []
+        skipped = 0
+        for line in bulk_text.splitlines():
             parts = line.strip().split(",", 1)
-            v = parts[0].strip().lower()
-            p = parts[1].strip() if len(parts) > 1 else ""
-            if not v:
+            word = parts[0].strip().lower()
+            phrase = parts[1].strip() if len(parts) > 1 else ""
+            if not word:
                 continue
-            if (st.session_state.vocab_df["vocab"] == v).any():
+            key = _normal_key(word)
+            if key in seen:
                 skipped += 1
                 continue
-            new_rows.append({"vocab": v, "phrase": p, "status": "New"})
-            added += 1
+            seen.add(key)
+            new_rows.append({"vocab": word, "phrase": phrase, "status": "New"})
 
-        if added:
-            st.session_state.vocab_df = pd.concat(
+        if new_rows:
+            updated = pd.concat(
                 [st.session_state.vocab_df, pd.DataFrame(new_rows)], ignore_index=True
             )
-            save_vocab(st.session_state.vocab_df)
-            msg = f"✅ Added {added} word(s)."
-            if skipped:
-                msg += f" Skipped {skipped} duplicate(s)."
-            st.success(msg)
-            st.rerun()
+            try:
+                st.session_state.vocab_df = save_vocab(updated)
+                message = f"Berhasil menambahkan {len(new_rows)} kata."
+                if skipped:
+                    message += f" {skipped} duplikat dilewati."
+                st.success(message)
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Gagal menyimpan ke Google Sheets: {exc}")
         elif skipped:
-            st.warning(f"All {skipped} word(s) already exist.")
+            st.warning(f"Semua {skipped} kata sudah ada.")
         else:
-            st.warning("No valid words found in the input.")
+            st.warning("Tidak ada kata valid di input.")
 
-# ══════════════════════════════════════════════════════════════
-#  TAB 2 — VOCABULARY
-# ══════════════════════════════════════════════════════════════
+
+# ═════════════════════════════════════════════════════════════════════════════
+# TAB 2 — VOCABULARY
+# ═════════════════════════════════════════════════════════════════════════════
 with tab_vocab:
     st.subheader(f"Vocabulary ({total} words)")
+    search = st.text_input("🔎 Search", "", key="vocab_search").strip()
+    status_filter = st.radio(
+        "Tampilkan", ["New", "Done", "All"], horizontal=True, key="vocab_filter"
+    )
 
-    search  = st.text_input("🔎 Search", "", key="t2_search").strip().lower()
-    status_filter = st.radio("Tampilkan", ["New", "Done", "All"], horizontal=True, key="t2_status")
     show_df = st.session_state.vocab_df.copy()
     if status_filter != "All":
         show_df = show_df[show_df["status"] == status_filter]
     if search:
-        show_df = show_df[show_df["vocab"].str.contains(search, case=False, na=False)]
+        show_df = show_df[show_df["vocab"].str.contains(search, case=False, na=False, regex=False)]
 
-    st.caption(f"{len(show_df)} dari {total} kata · scroll di dalam tabel untuk lihat semua")
-
-    # A real checkbox column: ticks stay when you tap other cells
+    st.caption(f"Menampilkan {len(show_df)} dari {total} kata.")
     show_df.insert(0, "delete", False)
     edited_df = st.data_editor(
         show_df,
@@ -492,134 +657,190 @@ with tab_vocab:
         hide_index=True,
         column_config={
             "delete": st.column_config.CheckboxColumn("🗑️", width="small"),
+            "vocab": st.column_config.TextColumn("Word", required=True),
             "status": st.column_config.SelectboxColumn(
                 "Status", options=["New", "Done"], required=True
             ),
         },
     )
 
-    n_del = int(edited_df["delete"].sum())
-    if n_del:
-        st.warning(f"{n_del} kata akan dihapus saat Save Changes.")
+    delete_count = int(edited_df["delete"].sum())
+    if delete_count:
+        st.warning(f"{delete_count} kata akan dihapus saat Save Changes.")
 
-    col_save, col_reset = st.columns(2)
+    save_col, reset_col = st.columns(2)
+    if save_col.button("💾 Save Changes", type="primary", use_container_width=True):
+        updated = st.session_state.vocab_df.copy()
+        edited_indices = edited_df.index
+        valid_indices = edited_indices.intersection(updated.index)
+        updated.loc[valid_indices, ["vocab", "phrase", "status"]] = (
+            edited_df.loc[valid_indices, ["vocab", "phrase", "status"]].fillna("").values
+        )
+        to_delete = edited_df.index[edited_df["delete"]].intersection(updated.index)
+        updated = updated.drop(index=to_delete).reset_index(drop=True)
 
-    if col_save.button("💾 Save Changes", type="primary", use_container_width=True):
-        full = st.session_state.vocab_df.copy()
-        cols = ["vocab", "phrase", "status"]
-        full.loc[edited_df.index, cols] = edited_df[cols].fillna("").values
-        full = full.drop(index=edited_df.index[edited_df["delete"]]).reset_index(drop=True)
+        normalized_words = updated["vocab"].fillna("").astype(str).str.strip().str.casefold()
+        empty_words = int((normalized_words == "").sum())
+        duplicate_words = sorted(normalized_words[normalized_words.duplicated(keep=False)].unique())
+        if empty_words:
+            st.error("Word tidak boleh kosong. Perbaiki atau hapus baris yang kosong.")
+        elif duplicate_words:
+            st.error("Ada vocabulary duplikat: " + ", ".join(duplicate_words))
+        else:
+            try:
+                st.session_state.vocab_df = save_vocab(updated)
+                st.toast("Perubahan tersimpan di Google Sheets.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Gagal menyimpan perubahan: {exc}")
 
-        st.session_state.vocab_df = full
-        save_vocab(full)
-        st.toast("✅ Saved to Google Sheets!")
-        st.rerun()
 
-    if col_reset.button("🔄 Reset All to New", use_container_width=True):
-        st.session_state.vocab_df["status"] = "New"
-        save_vocab(st.session_state.vocab_df)
-        st.toast("🔄 All reset to New!")
-        st.rerun()
+    if reset_col.button("🔄 Reset All to New", use_container_width=True):
+        updated = st.session_state.vocab_df.copy()
+        updated["status"] = "New"
+        try:
+            st.session_state.vocab_df = save_vocab(updated)
+            st.toast("Semua status dikembalikan ke New.")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Gagal mereset status: {exc}")
 
     st.divider()
     st.download_button(
         "💾 Download backup CSV",
-        data=st.session_state.vocab_df.to_csv(index=False).encode("utf-8"),
+        data=st.session_state.vocab_df.to_csv(index=False).encode("utf-8-sig"),
         file_name=f"vocab_backup_{datetime.now().strftime('%Y%m%d')}.csv",
         mime="text/csv",
         use_container_width=True,
     )
 
-# ══════════════════════════════════════════════════════════════
-#  TAB 3 — GENERATE
-# ══════════════════════════════════════════════════════════════
-with tab_gen:
 
-    if st.session_state.csv_bytes is not None:
-        st.success(f"✅ {len(st.session_state.preview_notes)} cards ready!")
+# ═════════════════════════════════════════════════════════════════════════════
+# TAB 3 — GENERATE
+# ═════════════════════════════════════════════════════════════════════════════
+with tab_generate:
+    has_results = st.session_state.csv_bytes is not None or bool(st.session_state.generation_failures)
 
-        st.download_button(
-            "📥 Download Anki CSV (.txt)",
-            data=st.session_state.csv_bytes,
-            file_name=f"vocab_anki_{datetime.now().strftime('%Y%m%d_%H%M')}.txt",
-            mime="text/plain",
-            use_container_width=True,
-        )
+    if has_results:
+        if st.session_state.preview_notes:
+            st.success(f"✅ {len(st.session_state.preview_notes)} kartu valid siap diunduh.")
+            st.download_button(
+                "📥 Download Anki TSV (.txt)",
+                data=st.session_state.csv_bytes,
+                file_name=f"vocab_anki_{datetime.now().strftime('%Y%m%d_%H%M')}.txt",
+                mime="text/plain",
+                use_container_width=True,
+            )
+            st.caption(
+                "Impor ke Anki: File → Import → pilih file → separator Tab → aktifkan Allow HTML."
+            )
+        else:
+            st.error("Tidak ada kartu yang lolos validasi. Semua kata tetap berstatus New.")
 
-        st.caption("Import di Anki: **File → Import** → pilih file ini → separator = **Tab**, centang **Allow HTML**")
+        if st.session_state.generation_failures:
+            with st.expander(
+                f"⚠️ {len(st.session_state.generation_failures)} kata perlu dicoba lagi / diperiksa",
+                expanded=True,
+            ):
+                for failure in st.session_state.generation_failures:
+                    st.markdown(
+                        f"**{html.escape(failure['vocab'])}** — {html.escape(failure['reason'])}",
+                        unsafe_allow_html=True,
+                    )
 
-        # Kartu yang kata terjemahannya gagal di-bold → beri tahu, jangan diam-diam salah
-        missing = _bold_missing(st.session_state.preview_notes)
-        if missing:
-            st.warning("⚠️ Bold terjemahan tidak ketemu untuk: " + ", ".join(missing))
+        missing_front = _front_missing(st.session_state.preview_notes)
+        if missing_front:
+            st.warning(
+                "Vocabulary tidak ditemukan secara utuh di kalimat Inggris untuk: "
+                + ", ".join(missing_front)
+            )
+
+        missing_bold = _bold_missing(st.session_state.preview_notes)
+        if missing_bold:
+            st.warning("Penanda bold terjemahan tidak ditemukan untuk: " + ", ".join(missing_bold))
 
         if st.session_state.preview_notes:
             with st.expander("👁️ Preview kartu (5 pertama)", expanded=True):
                 for note in st.session_state.preview_notes[:5]:
-                    pos   = note.get("part_of_speech", "")
-                    ipa   = note.get("pronunciation_ipa", "")
-                    front = _md(build_front(note))
-                    back  = _md(_back_sentence(note)) or "—"
-
-                    st.markdown(f"**Front:** {front}")
-                    st.markdown(f"**Back:** *(kalimat sama)* → `{pos}` {ipa}  \n🇮🇩 {back}")
+                    st.markdown(f"**Front:** {build_front(note)}", unsafe_allow_html=True)
+                    st.markdown(f"**Back:** {build_back(note)}", unsafe_allow_html=True)
                     st.divider()
 
-        if st.button("🔄 Generate lagi", use_container_width=True):
-            st.session_state.csv_bytes     = None
+        if st.button("🔄 Generate lagi / coba kata yang gagal", use_container_width=True):
+            st.session_state.csv_bytes = None
             st.session_state.preview_notes = []
+            st.session_state.generation_failures = []
             st.rerun()
 
     else:
-        new_df = st.session_state.vocab_df[st.session_state.vocab_df["status"] == "New"].copy()
+        new_df = st.session_state.vocab_df[
+            st.session_state.vocab_df["status"] == "New"
+        ].copy()
 
         if new_df.empty:
             st.warning(
-                "Tidak ada kata 'New'. "
-                "Tambah di tab **Add**, atau reset status di **Vocabulary**."
+                "Tidak ada kata berstatus New. Tambahkan kata di tab Add atau reset status di Vocabulary."
             )
         else:
-            st.subheader("Generate Anki CSV")
-
-            st.write("**Pilih kata yang mau di-export:**")
-            sel_df = new_df[["vocab", "phrase"]].copy()
-            sel_df.insert(0, "Export", True)
-
-            edited_sel = st.data_editor(
-                sel_df,
+            st.subheader("Generate Anki Cards")
+            ipa_accent = st.selectbox(
+                "IPA accent",
+                ["British English (UK)", "American English (US)"],
+                index=0,
+                help="Pilih satu aksen agar notasi IPA konsisten dalam satu batch.",
+            )
+            st.write("**Pilih kata yang mau dibuatkan kartu:**")
+            selection_df = new_df[["vocab", "phrase"]].copy()
+            selection_df.insert(0, "Export", True)
+            edited_selection = st.data_editor(
+                selection_df,
                 hide_index=True,
                 use_container_width=True,
                 column_config={
                     "Export": st.column_config.CheckboxColumn("Export?", required=True),
-                    "vocab":  st.column_config.TextColumn("Word",   disabled=True),
+                    "vocab": st.column_config.TextColumn("Word", required=True),
                     "phrase": st.column_config.TextColumn("Phrase", disabled=True),
                 },
             )
 
-            selected = edited_sel[edited_sel["Export"] == True]
-            n        = len(selected)
-            n_batch  = math.ceil(n / 10) if n > 0 else 0
-
-            if n > 0:
-                st.info(f"📦 **{n}** kata  ·  **{n_batch}** batch  ·  ~{n_batch * 5}–{n_batch * 8}s")
-
+            selected = edited_selection[edited_selection["Export"] == True]
+            selected_count = len(selected)
+            batch_count = (selected_count + BATCH_SIZE - 1) // BATCH_SIZE
+            if selected_count:
+                st.info(f"📦 {selected_count} kata · {batch_count} batch")
                 if st.button("🚀 Generate Cards", type="primary", use_container_width=True):
-                    vocab_list = selected[["vocab", "phrase"]].values.tolist()
-                    notes = generate_cards(vocab_list, batch_size=10)
+                    selected_items = selected[["vocab", "phrase"]].values.tolist()
+                    generated = generate_cards(selected_items, ipa_accent, batch_size=BATCH_SIZE)
+                    success_notes = generated["success"]
+                    failed_items = generated["failed"]
 
-                    if notes:
-                        csv_data = create_anki_csv(notes)
+                    st.session_state.preview_notes = success_notes
+                    st.session_state.generation_failures = failed_items
+                    st.session_state.csv_bytes = create_anki_tsv(success_notes) if success_notes else None
 
-                        done_vocabs = {n["vocab"] for n in notes}
-                        st.session_state.vocab_df.loc[
-                            st.session_state.vocab_df["vocab"].isin(done_vocabs), "status"
-                        ] = "Done"
-                        save_vocab(st.session_state.vocab_df)
+                    if success_notes:
+                        updated = st.session_state.vocab_df.copy()
+                        successful_words = {_normal_key(note["vocab"]) for note in success_notes}
+                        for index, row in updated.iterrows():
+                            if _normal_key(row["vocab"]) in successful_words:
+                                # Save AI-created examples so they remain available after reset/reload.
+                                matching_note = next(
+                                    note for note in success_notes
+                                    if _normal_key(note["vocab"]) == _normal_key(row["vocab"])
+                                )
+                                if not str(row["phrase"]).strip():
+                                    updated.at[index, "phrase"] = matching_note["phrase"]
+                                updated.at[index, "status"] = "Done"
 
-                        st.session_state.csv_bytes     = csv_data
-                        st.session_state.preview_notes = notes
-                        st.rerun()
-                    else:
-                        st.error("❌ Gagal generate. Cek Gemini API key dan quota.")
+                        try:
+                            st.session_state.vocab_df = save_vocab(updated)
+                        except Exception as exc:
+                            # Keep cards downloadable, but do not claim status was saved.
+                            st.error(
+                                "Kartu berhasil dibuat, tetapi perubahan belum dipastikan tersimpan "
+                                "ke Google Sheets. Status tetap New di aplikasi; periksa worksheet "
+                                f"sebelum mencoba lagi. Detail: {exc}"
+                            )
+                    st.rerun()
             else:
                 st.warning("Pilih minimal satu kata.")
