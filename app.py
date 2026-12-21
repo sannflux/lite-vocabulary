@@ -15,12 +15,13 @@ Quality control (generation + independent AI language review before export):
     genuinely awkward language while preserving original cards if the reviewer fails.
 
 Required Streamlit secrets:
-  GEMINI_API_KEY = "..."
+  GEMINI_API_KEYS = ["key-1", "key-2", "key-3"]  # automatic fallback when one key is rate-limited
   SPREADSHEET_ID = "..."
   [gcp_service_account]
   ... service-account JSON fields ...
 
-Optional secret:
+Optional secrets:
+  GEMINI_API_KEY = "..."  # legacy single-key fallback; may be used together with GEMINI_API_KEYS
   GEMINI_MODEL = "gemini-3.5-flash-lite"
 """
 
@@ -68,7 +69,23 @@ def _esc(text: Any) -> str:
     return html.escape(str(text), quote=False).replace('"', "&quot;")
 
 try:
-    GEMINI_API_KEY = st.secrets["GEMINI_API_KEY"]
+    # Accept either a TOML list or a newline/comma-separated string. The old single-key
+    # secret remains supported and is appended as a fallback when it is not duplicated.
+    raw_api_keys = st.secrets.get("GEMINI_API_KEYS", [])
+    if isinstance(raw_api_keys, str):
+        configured_keys = re.split(r"[,;\n]+", raw_api_keys)
+    elif isinstance(raw_api_keys, (list, tuple)):
+        configured_keys = list(raw_api_keys)
+    else:
+        configured_keys = []
+
+    legacy_api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    GEMINI_API_KEYS = list(dict.fromkeys(
+        str(key).strip() for key in [*configured_keys, legacy_api_key] if str(key).strip()
+    ))
+    if not GEMINI_API_KEYS:
+        raise KeyError("Tambahkan GEMINI_API_KEYS atau GEMINI_API_KEY ke Streamlit Secrets.")
+
     SPREADSHEET_ID = st.secrets["SPREADSHEET_ID"]
     GCP_INFO = st.secrets["gcp_service_account"]
     MODEL_NAME = str(st.secrets.get("GEMINI_MODEL", "gemini-3.5-flash-lite"))
@@ -153,11 +170,78 @@ def save_vocab(df: pd.DataFrame) -> pd.DataFrame:
 
 # ─── Gemini ──────────────────────────────────────────────────────────────────
 @st.cache_resource
-def get_gemini_client():
-    return genai.Client(api_key=GEMINI_API_KEY)
+def get_gemini_client(api_key: str):
+    """Cache one SDK client per API key without exposing the key in the UI/logs."""
+    return genai.Client(api_key=api_key)
 
 
-gemini_client = get_gemini_client()
+class GeminiKeysExhaustedError(RuntimeError):
+    """Raised when every configured Gemini API key is rate-limited or rejected."""
+
+
+def _is_key_limit_error(exc: Exception) -> bool:
+    """Recognise quota/rate-limit errors and invalid-key/authentication errors."""
+    message = f"{type(exc).__name__} {exc}".casefold()
+    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if str(status) == "429" or str(status) == "401":
+        return True
+
+    rate_limit_hints = ("429", "resource_exhausted", "quota", "rate limit", "ratelimit")
+    invalid_key_hints = (
+        "api key not valid", "invalid api key", "api_key_invalid",
+        "unauthenticated", "authentication failed",
+    )
+    return any(hint in message for hint in rate_limit_hints + invalid_key_hints)
+
+
+def _current_gemini_key_index() -> int:
+    """Return the next key slot for this Streamlit session."""
+    try:
+        index = int(st.session_state.get("_gemini_api_key_index", 0))
+    except (TypeError, ValueError):
+        index = 0
+    return index % len(GEMINI_API_KEYS)
+
+
+def _generate_content_with_key_rotation(prompt: str, config: dict):
+    """Try the current key first, then rotate through the remaining keys on quota/auth errors.
+
+    A successful key becomes the first choice for the next request. Non-quota errors are
+    returned to the normal retry handler so network/model errors keep their existing retry logic.
+    """
+    key_count = len(GEMINI_API_KEYS)
+    first_index = _current_gemini_key_index()
+    last_key_error: Exception | None = None
+
+    for offset in range(key_count):
+        key_index = (first_index + offset) % key_count
+        st.session_state["_gemini_api_key_index"] = key_index
+        try:
+            client = get_gemini_client(GEMINI_API_KEYS[key_index])
+            response = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=prompt,
+                config=config,
+            )
+            # Keep using the successful key for subsequent batches/review requests.
+            st.session_state["_gemini_api_key_index"] = key_index
+            return response
+        except Exception as exc:
+            if not _is_key_limit_error(exc):
+                raise
+            last_key_error = exc
+            logger.warning(
+                "Gemini API key slot %d/%d hit a quota/rate limit or auth error; switching to another key.",
+                key_index + 1, key_count,
+            )
+
+    # Start from the next slot the next time the user tries again.
+    st.session_state["_gemini_api_key_index"] = (first_index + 1) % key_count
+    detail = _first_line(last_key_error) if last_key_error else "unknown key error"
+    raise GeminiKeysExhaustedError(
+        f"Semua {key_count} Gemini API key terkena limit atau ditolak. "
+        f"Tambahkan key lain atau tunggu kuota pulih. Detail terakhir: {detail}"
+    )
 
 
 # ─── AI instructions ─────────────────────────────────────────────────────────
@@ -677,9 +761,8 @@ def _request_batch(
     last_error = "Gemini tidak mengembalikan hasil yang valid."
     for attempt in range(MAX_RETRIES):
         try:
-            response = gemini_client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
+            response = _generate_content_with_key_rotation(
+                prompt,
                 config={
                     "response_mime_type": "application/json",
                     "max_output_tokens": 8192,
@@ -687,7 +770,11 @@ def _request_batch(
             )
             parsed = _parse_json(getattr(response, "text", None))
             return _validate_batch(parsed, batch, accent)
-        except Exception as exc:  # network, quota, unreadable JSON ...
+        except GeminiKeysExhaustedError as exc:
+            # Do not waste the remaining retries by immediately reusing every exhausted key.
+            last_error = _first_line(exc)
+            break
+        except Exception as exc:  # network, unreadable JSON, and other retryable failures
             last_error = _first_line(exc)
             if attempt < MAX_RETRIES - 1:
                 time.sleep(_retry_delay(exc, attempt))
@@ -723,13 +810,16 @@ def _request_review_batch(batch: list[dict], accent: str) -> tuple[list[dict], l
     last_error = "Respons reviewer tidak valid."
     for attempt in range(REVIEW_MAX_RETRIES):
         try:
-            response = gemini_client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
+            response = _generate_content_with_key_rotation(
+                prompt,
                 config={"response_mime_type": "application/json", "max_output_tokens": 8192},
             )
             parsed = _parse_json(getattr(response, "text", None))
             return _validate_batch(parsed, review_sources, accent)
+        except GeminiKeysExhaustedError as exc:
+            # Keep the already-generated cards; review_cards() will preserve originals on failure.
+            last_error = _first_line(exc)
+            break
         except Exception as exc:
             last_error = _first_line(exc)
             if attempt < REVIEW_MAX_RETRIES - 1:
