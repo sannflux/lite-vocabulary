@@ -6,6 +6,14 @@ Front: English example sentence with the target vocabulary highlighted in orange
 Back: dashed divider, POS, IPA, short meaning, and Indonesian translation (English sentence is not repeated).
 Output: UTF-8 tab-separated .txt file for Anki Basic note type.
 
+Quality control (every Gemini answer is checked before it becomes a card):
+  * the orange Indonesian highlight must cover the WHOLE equivalent of the vocabulary (never half a phrase,
+    never half a word) and must match the "Meaning" line;
+  * POS labels and IPA are normalised to one house style (Title Case labels; /…/ without syllable dots,
+    "e" not "ɛ", r-less British or rhotic American);
+  * cards that fail a check are sent back to Gemini with the exact problem (REPAIR_ROUNDS), and only then
+    left as "New" with a visible reason.
+
 Required Streamlit secrets:
   GEMINI_API_KEY = "..."
   SPREADSHEET_ID = "..."
@@ -22,6 +30,7 @@ import html
 import json
 import re
 import time
+import unicodedata
 from datetime import datetime
 from typing import Any
 
@@ -37,8 +46,23 @@ st.set_page_config(page_title="📚 Vocab App", layout="centered", page_icon="�
 
 COLUMNS = ["vocab", "phrase", "status"]
 BATCH_SIZE = 10
-MAX_RETRIES = 3
+MAX_RETRIES = 3        # attempts per Gemini request (network / rate-limit / unreadable JSON)
+REPAIR_ROUNDS = 2      # extra passes that re-ask Gemini only for cards that failed a quality check
 ORANGE = "#E67E22"
+ACCENTS = ["British English (UK)", "American English (US)"]
+DEFAULT_ACCENT = ACCENTS[0]
+
+# Shared text helpers (defined up here so every function below can rely on them).
+_MARK_RE = re.compile(r"\[\[(.+?)\]\]", re.S)
+_EDGE = " \t\n.,;:!?\"'“”‘’()…—"
+
+
+def _esc(text: Any) -> str:
+    """HTML-escape text for an element body.
+
+    Apostrophes stay readable (no &#x27; in the cards). A double quote becomes &quot;: Anki's text importer reads a
+    field that STARTS with a raw " as a quoted CSV field, which swallows the tab and the following lines."""
+    return html.escape(str(text), quote=False).replace('"', "&quot;")
 
 try:
     GEMINI_API_KEY = st.secrets["GEMINI_API_KEY"]
@@ -133,51 +157,121 @@ def get_gemini_client():
 gemini_client = get_gemini_client()
 
 
-# ─── AI instructions and validation ──────────────────────────────────────────
-_PROMPT = """Kamu adalah kamus Inggris–Indonesia yang teliti untuk penutur asli Indonesia.
-Buat SATU hasil untuk setiap item input. Jangan menambah atau menghilangkan item.
+# ─── AI instructions ─────────────────────────────────────────────────────────
+# Placeholders {accent}, {examples}, {batch} are filled with str.replace (not str.format),
+# so JSON braces in the examples never need escaping.
+_PROMPT = """Kamu adalah penyusun kartu kosakata Inggris–Indonesia yang teliti, untuk penutur asli Indonesia.
+Balas HANYA dengan satu JSON array: tepat satu objek per item input, dalam urutan yang sama.
+Jangan menambah, menghilangkan, atau menggabungkan item. Tanpa HTML, Markdown, atau komentar di luar JSON.
 
-KETEPATAN MAKNA:
-- Gunakan phrase sebagai konteks untuk menentukan arti vocab.
-- Jika phrase kosong, buat satu kalimat Inggris pendek dengan konteks yang cukup.
-- Jangan mengarang arti untuk kata yang tidak dikenali, kemungkinan salah eja, nama diri,
-  atau istilah yang konteksnya tidak cukup. Tandai needs_review=true dan jelaskan alasannya.
-- Jangan menyimpulkan makna hanya dari kemiripan ejaan.
-- Gunakan terjemahan Indonesia yang lazim, natural, dan sesuai konteks; hindari bahasa kuno
-  atau terlalu baku. Gunakan frasa pendek jika satu kata tidak cukup.
+MAKNA
+- Pakai phrase (jika ada) sebagai konteks untuk menentukan arti vocab.
+- Jika phrase kosong, tulis SATU kalimat Inggris pendek yang natural dengan konteks cukup, memakai vocab
+  persis seperti ditulis (bentuk -s/-ed/-ing boleh).
+- Jangan mengarang arti untuk kata yang tidak dikenali, kemungkinan salah eja, nama diri, atau konteks yang
+  kurang. Tandai needs_review=true dan jelaskan alasannya. Jangan menyimpulkan makna hanya dari kemiripan ejaan.
+- Terjemahan harus lazim, sederhana, dan enak di telinga penutur Indonesia sehari-hari: bukan kata demi kata,
+  bukan bahasa kuno atau kaku. Samakan tingkat rasa bahasa aslinya (kasar/slang/formal).
+  Hindari konstruksi janggal: "para orang", "miliknya" yang tidak perlu, mengulang kata yang sama
+  ("panas ... panas"), atau kata benda yang dipaksa berimbuhan ("berprestise"). Jika padanan kamus terdengar
+  aneh di kalimat itu, pakai kata yang memang dipakai orang Indonesia di situasi yang sama.
+- Pilih arti yang cocok dengan konteks kalimat, bukan arti yang paling harfiah.
 
-PRONUNCIATION:
-- Gunakan IPA sesuai aksen yang diminta: {accent}.
-- Jangan mencampur simbol atau pelafalan British dan American dalam satu hasil.
-
-PART OF SPEECH:
-- Berikan kelas kata yang paling tepat.
-- Untuk ungkapan, gunakan label yang informatif seperti Phrasal Verb, Idiom, atau Expression
-  bila lebih tepat daripada sekadar Verb atau Noun.
-
-ATURAN phrase_id:
-- Terjemahkan phrase_en secara natural, bukan kata demi kata.
-- Gunakan padanan vocab yang sama dengan field translation.
-- Bungkus HANYA satu kata/frasa Indonesia yang menerjemahkan vocab dengan [[ ]] dan [[ ]].
-- Tepat SATU pasang penanda. Jangan masukkan tanda baca ke dalam penanda.
-- Jika kata yang sama muncul dua kali, tandai hanya kemunculan yang menerjemahkan vocab.
-
-FORMAT FIELD:
+FIELD (semua wajib ada)
 - vocab: salin persis dari input.
-- part_of_speech: kelas kata.
-- pronunciation_ipa: notasi IPA.
-- translation: arti utama dalam Bahasa Indonesia, sekitar 1–4 kata.
-- phrase_en: salin phrase input secara persis bila tidak kosong; jika kosong, buat contoh baru.
-- phrase_id: terjemahan natural dari phrase_en dengan tepat satu pasang [[ ]].
-- bold_word: isi penanda [[ ]] tanpa tanda kurung siku.
-- needs_review: true jika ejaan, identitas kata, atau maknanya tidak cukup pasti; selain itu false.
-- review_note: alasan singkat jika needs_review=true; selain itu string kosong.
+- part_of_speech: SATU label dari daftar ini, selalu berawalan kapital: Noun, Verb, Adjective, Adverb,
+  Preposition, Conjunction, Pronoun, Interjection, Phrasal Verb, Idiom, Expression
+  (boleh juga Noun Phrase, Verb Phrase, Adjective Phrase). Kelas kata harus sesuai fungsi vocab di kalimat itu.
+  Phrasal Verb = verb + partikel (size up, wind up). Idiom = ungkapan kiasan yang artinya tidak bisa ditebak
+  dari kata-katanya. Kolokasi atau frasa biasa BUKAN Idiom: pakai Expression atau Noun/Verb/Adjective Phrase.
+- pronunciation_ipa: IPA fonemik untuk SELURUH vocab (setiap kata, bentuk persis seperti ditulis, termasuk
+  -s/-ed/-ing), diapit garis miring. Aksen: {accent}.
+  Gaya seragam untuk semua item: tanpa titik pemisah suku kata; pakai e (bukan ɛ), ɡ, tʃ, dʒ; tanda stres ˈ ˌ;
+  tanda panjang ː; spasi antar kata; tulis akhiran lemah penuh (/ən/, /əl/), bukan /n̩/ atau /ʃn/.
+  British (UK): non-rhotik. Jangan tulis r setelah vokal kalau tidak diikuti vokal (/ˈmʌstə/, bukan /ˈmʌstər/
+  atau /ˈmʌstə(r)/); diftong /əʊ/ dan /eə/. American (US): rhotik; /oʊ/, /ɚ/, /ɝ/.
+  Satu aksen saja per hasil; jangan mencampur simbol British dan American.
+  Periksa bunyi akhiran: -s setelah konsonan tak bersuara = /s/ (wimps = /wɪmps/); -ed = /t/, /d/, atau /ɪd/;
+  huruf g bisa dibaca /dʒ/ (wager).
+- translation: arti utama dalam Bahasa Indonesia, 1–4 kata, tanpa tanda kurung atau garis miring.
+  Ini harus kata/frasa yang benar-benar dipakai di phrase_id.
+- phrase_en: salin phrase input persis bila tidak kosong; jika kosong, kalimat contoh barumu.
+- phrase_id: terjemahan natural dari phrase_en. Tulis kalimat Indonesia yang wajar DULU, lalu bungkus SELURUH
+  padanan vocab di dalamnya dengan tepat SATU pasang [[ ]].
+  • Bungkus semua kata padanannya, bukan sebagian: "Mereka [[terus berjalan]] menerjang hujan."
+    (salah: "Mereka [[terus]] berjalan ..." bila padanannya "terus berjalan").
+  • Kata berimbuhan dibungkus utuh: [[berpengaruh]], bukan ber[[pengaruh]].
+  • Isi [[ ]] harus sama dengan translation, kecuali berubah karena imbuhan, bentuk pasif, atau jamak.
+    Jangan memasukkan tanda baca atau kata lain di luar padanan.
+- bold_word: isi [[ ]] tanpa kurung siku.
+- needs_review: true bila ejaan, identitas kata, atau maknanya tidak cukup pasti; selain itu false.
+- review_note: alasan singkat bila needs_review=true; selain itu string kosong.
 
-Jangan sertakan HTML, Markdown, atau komentar di luar JSON.
+CONTOH FORMAT (pola saja, jangan disalin isinya)
+Input contoh:
+{example_input}
+Jawaban contoh:
+{example_output}
+
+PERBAIKAN: bila sebuah item input punya field "problem", jawaban sebelumnya untuk item itu ditolak karena
+alasan tersebut dan field "previous" berisi jawaban lama. Perbaiki masalahnya, tetap patuhi semua aturan di atas.
+
+CEK AKHIR untuk setiap objek sebelum menjawab: (1) seluruh translation ada di dalam [[ ]]; (2) bold_word sama
+dengan isi [[ ]]; (3) IPA seragam dan tanpa titik; (4) label POS dari daftar; (5) kalimat Indonesia terdengar natural.
 
 INPUT JSON:
 {batch}
 """
+
+
+def _is_uk(accent: str) -> bool:
+    return not re.search(r"\b(us|american)\b", str(accent or "").casefold())
+
+
+def _prompt_examples(accent: str) -> tuple[str, str]:
+    """Format examples (as JSON text) whose IPA matches the requested accent."""
+    tone = "/təʊn daʊn/" if _is_uk(accent) else "/toʊn daʊn/"
+    example_in = [
+        {"vocab": "meticulous", "phrase": ""},
+        {"vocab": "tone down", "phrase": "The editor asked him to tone down the criticism."},
+        {"vocab": "blorptic", "phrase": ""},
+    ]
+    example_out = [
+        {
+            "vocab": "meticulous", "part_of_speech": "Adjective", "pronunciation_ipa": "/məˈtɪkjələs/",
+            "translation": "sangat teliti", "phrase_en": "She is meticulous about keeping her notes organized.",
+            "phrase_id": "Dia [[sangat teliti]] dalam menjaga catatannya tetap rapi.",
+            "bold_word": "sangat teliti", "needs_review": False, "review_note": "",
+        },
+        {
+            "vocab": "tone down", "part_of_speech": "Phrasal Verb", "pronunciation_ipa": tone,
+            "translation": "melunakkan", "phrase_en": "The editor asked him to tone down the criticism.",
+            "phrase_id": "Editor itu memintanya untuk [[melunakkan]] kritiknya.",
+            "bold_word": "melunakkan", "needs_review": False, "review_note": "",
+        },
+        {
+            "vocab": "blorptic", "part_of_speech": "", "pronunciation_ipa": "", "translation": "",
+            "phrase_en": "", "phrase_id": "", "bold_word": "", "needs_review": True,
+            "review_note": "Kata tidak dikenali; periksa ejaan.",
+        },
+    ]
+    return (
+        json.dumps(example_in, ensure_ascii=False),
+        json.dumps(example_out, ensure_ascii=False, indent=1),
+    )
+
+
+def build_prompt(batch: list[dict[str, str]], accent: str, feedback: dict[str, dict] | None = None) -> str:
+    """Fill the prompt. `feedback` maps vocab key -> {"problem": ..., "previous": ...} for repair passes."""
+    feedback = feedback or {}
+    payload = [{**item, **feedback.get(_normal_key(item["vocab"]), {})} for item in batch]
+    example_in, example_out = _prompt_examples(accent)
+    return (
+        _PROMPT.replace("{accent}", accent)
+        .replace("{example_input}", example_in)
+        .replace("{example_output}", example_out)
+        .replace("{batch}", json.dumps(payload, ensure_ascii=False))  # user text goes in last
+    )
 
 
 def _parse_json(text: str | None) -> Any:
@@ -198,7 +292,7 @@ def _parse_json(text: str | None) -> Any:
 
 
 def _normal_key(value: Any) -> str:
-    return str(value or "").strip().casefold()
+    return " ".join(str(value or "").split()).casefold()
 
 
 def _as_bool(value: Any) -> bool:
@@ -212,87 +306,329 @@ def _as_bool(value: Any) -> bool:
     return False
 
 
-def _validate_batch(parsed: Any, batch: list[dict[str, str]]) -> tuple[list[dict], list[dict]]:
-    """Validate each returned note independently; invalid notes remain New."""
-    if not isinstance(parsed, list):
-        raise ValueError("Respons Gemini bukan JSON array.")
-    if len(parsed) != len(batch):
-        raise ValueError(f"Jumlah hasil tidak sesuai (input {len(batch)}, hasil {len(parsed)}).")
+# ─── Language normalisation: POS label, IPA, Indonesian highlight ────────────
+_POS_ALIASES = {
+    "n": "Noun", "noun": "Noun",
+    "v": "Verb", "verb": "Verb",
+    "adj": "Adjective", "adjective": "Adjective",
+    "adv": "Adverb", "adverb": "Adverb",
+    "prep": "Preposition", "preposition": "Preposition",
+    "conj": "Conjunction", "conjunction": "Conjunction",
+    "pron": "Pronoun", "pronoun": "Pronoun",
+    "interj": "Interjection", "interjection": "Interjection", "exclamation": "Interjection",
+    "phrasal verb": "Phrasal Verb",
+    "idiom": "Idiom", "idiomatic expression": "Idiom",
+    "expression": "Expression", "phrase": "Expression", "set phrase": "Expression",
+    "fixed expression": "Expression", "collocation": "Expression",
+}
 
-    expected = {_normal_key(item["vocab"]): item for item in batch}
-    if len(expected) != len(batch):
-        raise ValueError("Daftar input berisi vocabulary duplikat.")
 
-    received: set[str] = set()
-    successful: list[dict] = []
-    flagged: list[dict] = []
+def _normalize_pos(value: Any) -> str:
+    """One spelling per label: 'phrasal verb' -> 'Phrasal Verb', 'adj.' -> 'Adjective'."""
+    raw = re.sub(r"[\s_\-]+", " ", str(value or "").replace(".", " ")).strip().casefold()
+    return _POS_ALIASES.get(raw) or " ".join(word.capitalize() for word in raw.split())
 
-    def reject(source: dict[str, str], reason: str) -> None:
-        flagged.append({"vocab": source["vocab"], "phrase": source["phrase"], "reason": reason})
+
+_IPA_VOWELS = set("aeiouyæɑɒɔəɜɪʊʌɐɚɝøœɯɤɵɘɞɶ")  # 'ɛ' is rewritten to 'e' before this is used
+
+
+def _drop_silent_r(ipa: str) -> str:
+    """Non-rhotic (British) citation form: delete an 'r' that follows a vowel and is not followed by one."""
+    out: list[str] = []
+    for index, char in enumerate(ipa):
+        if char == "r" and out and (out[-1] in _IPA_VOWELS or out[-1] == "ː"):
+            following = ipa[index + 1] if index + 1 < len(ipa) else ""
+            if following not in _IPA_VOWELS:
+                continue
+        out.append(char)
+    return "".join(out)
+
+
+def _normalize_ipa(value: Any, accent: str = DEFAULT_ACCENT) -> str:
+    """Return IPA in one house style, wrapped in /…/. Returns "" if it cannot be an IPA transcription.
+
+    House style: no syllable dots, 'e' (not 'ɛ'), 'ɡ' (U+0261), affricates as tʃ/dʒ, ASCII ':' and "'" turned
+    into ː and ˈ; British = non-rhotic without "(r)"/final r and with /əʊ/; American = rhotic with /oʊ/.
+    """
+    text = unicodedata.normalize("NFC", str(value or "")).strip().strip("/[]").strip()
+    for old, new in (("\u0361", ""), ("\u035c", ""), ("ʧ", "tʃ"), ("ʤ", "dʒ"), ("ɹ", "r"), ("ɛ", "e"),
+                     ("g", "ɡ"), ("'", "ˈ"), (":", "ː")):
+        text = text.replace(old, new)
+    text = text.replace(".", "").replace("·", "")
+    uk = _is_uk(accent)
+    text = text.replace("(r)", "" if uk else "r")
+    text = text.replace("oʊ", "əʊ") if uk else text.replace("əʊ", "oʊ")
+    if uk:
+        text = text.replace("ɝː", "ɜː").replace("ɝ", "ɜː").replace("ɚ", "ə")
+        text = _drop_silent_r(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or "/" in text or re.search(r"[A-Z0-9\[\]<>{}\\\"&#]", text):
+        return ""  # nothing left, a second transcription, or characters that never occur in an IPA transcription
+    return f"/{text}/"
+
+
+def _split_marked(text: str) -> tuple[str, str, str] | None:
+    """Split 'before [[core]] after'; punctuation inside the markers moves outside. None unless exactly one pair."""
+    if text.count("[[") != 1 or text.count("]]") != 1:
+        return None
+    match = _MARK_RE.search(text)
+    if not match:
+        return None
+    inner = match.group(1)
+    core = inner.strip(_EDGE)
+    if not core:  # only punctuation between the markers: nothing to highlight (the caller rejects the card)
+        return text[: match.start()] + inner, "", text[match.end():]
+    lead = inner[: len(inner) - len(inner.lstrip(_EDGE))]
+    trail = inner[len(lead) + len(core):]
+    return text[: match.start()] + lead, core, trail + text[match.end():]
+
+
+def _extend_to_word(before: str, core: str, after: str) -> tuple[str, str, str, bool]:
+    """Never leave a word cut by the highlight: ber[[prestise]] -> [[berprestise]], [[anak]]-anak -> [[anak-anak]]."""
+    start = len(before)
+    while start > 0 and (
+        before[start - 1].isalnum() or (before[start - 1] == "-" and start > 1 and before[start - 2].isalnum())
+    ):
+        start -= 1
+    end = 0
+    while end < len(after) and (
+        after[end].isalnum() or (after[end] == "-" and end + 1 < len(after) and after[end + 1].isalnum())
+    ):
+        end += 1
+    if start == len(before) and end == 0:
+        return before, core, after, False
+    return before[:start], before[start:] + core + after[:end], after[end:], True
+
+
+def _extend_to_gloss(before: str, core: str, after: str, gloss: str) -> tuple[str, str, str, bool]:
+    """If the sentence contains the whole `translation` and the highlight covers only part of it, cover all of it."""
+    words = gloss.split()
+    if not words or core.casefold() == gloss.casefold():
+        return before, core, after, False
+    text = before + core + after
+    pattern = r"(?<!\w)" + r"\s+".join(re.escape(word) for word in words) + r"(?!\w)"
+    low, high = len(before), len(before) + len(core)
+    for match in re.finditer(pattern, text, flags=re.I):
+        if match.start() <= low and match.end() >= high and match.end() - match.start() > high - low:
+            return text[: match.start()], text[match.start(): match.end()], text[match.end():], True
+    return before, core, after, False
+
+
+_ID_STOP = {
+    "yang", "dan", "di", "ke", "dari", "dengan", "untuk", "pada", "itu", "ini", "para", "sebuah", "seorang",
+    "sang", "si", "atau", "akan", "telah", "sudah", "tidak", "dia", "saya", "aku", "kamu", "kami", "kita", "mereka",
+}
+_ID_PREFIXES = ("meng", "meny", "mem", "men", "me", "peng", "peny", "pem", "pen", "per", "ber", "ter", "di", "ke", "se", "pe")
+_ID_SUFFIXES = ("kan", "nya", "lah", "kah", "an", "i")
+
+
+def _id_words(text: str) -> list[str]:
+    return re.findall(r"[^\W\d_]+", text.casefold())
+
+
+def _id_stem(word: str) -> str:
+    """Very rough Indonesian stem; only good enough to see that 'terasa' and 'dirasakan' are related."""
+    for prefix in _ID_PREFIXES:
+        if word.startswith(prefix) and len(word) - len(prefix) >= 3:
+            word = word[len(prefix):]
+            break
+    for suffix in _ID_SUFFIXES:
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            word = word[: -len(suffix)]
+            break
+    return word
+
+
+def _is_partial(core: str, gloss: str) -> bool:
+    """True when the highlight holds only some of the words of `translation` (e.g. 'terus' vs 'terus berjalan')."""
+    marked, wanted = set(_id_words(core)), set(_id_words(gloss))
+    return bool(marked) and marked < wanted
+
+
+def _is_related(core: str, gloss: str) -> bool:
+    """Lenient check that the highlighted words and the Meaning line talk about the same thing."""
+    stems_a = [_id_stem(w) for w in _id_words(core) if w not in _ID_STOP]
+    stems_b = [_id_stem(w) for w in _id_words(gloss) if w not in _ID_STOP]
+    if not stems_a or not stems_b:
+        return True
+    return any(a == b or (min(len(a), len(b)) >= 3 and (a in b or b in a)) for a in stems_a for b in stems_b)
+
+
+# ─── Validation of Gemini's answer ───────────────────────────────────────────
+def _previous_answer(data: dict) -> dict[str, str]:
+    """The fields of an earlier answer, shown back to Gemini in a repair pass."""
+    keys = ("part_of_speech", "pronunciation_ipa", "translation", "phrase_en", "phrase_id")
+    return {key: str(data[key]) for key in keys if str(data.get(key, "")).strip()}
+
+
+def _build_note(raw: dict, source: dict[str, str], accent: str) -> tuple[dict | None, str, bool]:
+    """Validate and normalise ONE Gemini result.
+
+    Returns (note, reason, retry). `note` is None when the card is rejected, and `retry` says whether asking Gemini
+    again can help. An accepted note carries `fixes` (things repaired automatically) and `soft` (problems that
+    deserve one more attempt but do not make the card unusable).
+    """
+    item = dict(raw)
+    item["vocab"] = source["vocab"]
+    if _as_bool(item.get("needs_review", False)):
+        note = " ".join(str(item.get("review_note") or "").split())
+        return None, note or "AI menandai kata ini perlu diperiksa.", False
 
     required = ["part_of_speech", "pronunciation_ipa", "translation", "phrase_en", "phrase_id"]
+    missing = [field for field in required if not str(item.get(field, "")).strip()]
+    if missing:
+        return None, "Field wajib kosong: " + ", ".join(missing), True
+
+    fixes: list[str] = []
+    soft: list[str] = []
+
+    phrase_en = str(item["phrase_en"]).strip()
+    if source["phrase"]:
+        phrase_en = source["phrase"]  # Preserve the user's exact example.
+    if not _find_vocab_match(phrase_en, source["vocab"]):
+        # A sentence written by the user cannot be repaired by asking Gemini again.
+        return None, "Vocabulary tidak ditemukan sebagai kata/frasa utuh di kalimat Inggris.", not source["phrase"]
+
+    old_pos = str(item["part_of_speech"]).strip()
+    pos = _normalize_pos(old_pos)
+    if pos != old_pos:
+        fixes.append(f"POS {old_pos} → {pos}")
+
+    old_ipa = str(item["pronunciation_ipa"]).strip()
+    ipa = _normalize_ipa(old_ipa, accent)
+    if not ipa:
+        return None, "Format IPA tidak valid; gunakan notasi di antara garis miring, misalnya /ˈwɜːd/.", True
+    if ipa != old_ipa:
+        fixes.append(f"IPA {old_ipa} → {ipa}")
+
+    translation = re.sub(r"\s+", " ", str(item["translation"])).strip().rstrip(".")
+    parts = _split_marked(re.sub(r"\s+", " ", str(item["phrase_id"])).strip())
+    if parts is None:
+        return None, "Terjemahan harus memiliki tepat satu pasang penanda [[ ]].", True
+    before, core, after = parts
+    if not core:
+        return None, "Penanda terjemahan kosong.", True
+    before, core, after, cut = _extend_to_word(before, core, after)
+    if cut:
+        fixes.append(f"penanda tidak boleh memotong kata → [[{core}]]")
+    before, core, after, widened = _extend_to_gloss(before, core, after, translation)
+    if widened:
+        fixes.append(f"penanda diperluas ke seluruh padanan → [[{core}]]")
+    if len(core.split()) > 6:
+        return None, "Penanda terjemahan terlalu panjang.", True
+
+    if _is_partial(core, translation):
+        soft.append(
+            f"Hanya sebagian padanan yang ditandai: [[{core}]] padahal translation = “{translation}”. "
+            "Tandai seluruh padanan di kalimat, atau samakan kalimat dan translation."
+        )
+    elif not _is_related(core, translation):
+        soft.append(f"Teks bertanda [[{core}]] tidak sama dengan translation “{translation}”. Samakan keduanya.")
+
+    item.update(
+        part_of_speech=pos,
+        pronunciation_ipa=ipa,
+        translation=translation,
+        phrase=phrase_en,
+        phrase_en=phrase_en,
+        phrase_id=re.sub(r"\s+", " ", f"{before}[[{core}]]{after}").strip(),
+        bold_word=core,
+        fixes=fixes,
+        soft=soft,
+    )
+    return item, "", False
+
+
+def _validate_batch(
+    parsed: Any, batch: list[dict[str, str]], accent: str = DEFAULT_ACCENT
+) -> tuple[list[dict], list[dict]]:
+    """Check every returned card on its own, so one bad card never costs the other nine.
+
+    Returns (notes, flagged): `notes` are usable cards in input order; `flagged` are rejected cards shaped like
+    {"vocab", "phrase", "reason", "retry", "previous"}. Only an answer that is not a usable JSON array at all raises,
+    so the caller can repeat the request.
+    """
+    if not isinstance(parsed, list):
+        raise ValueError("Respons Gemini bukan JSON array.")
+
+    expected: dict[str, dict[str, str]] = {}
+    for item in batch:
+        expected.setdefault(_normal_key(item["vocab"]), item)
+
+    received: dict[str, dict] = {}
     for raw in parsed:
-        if not isinstance(raw, dict):
-            raise ValueError("Ada item hasil yang bukan objek JSON.")
-        key = _normal_key(raw.get("vocab"))
-        if key not in expected:
-            raise ValueError(f"Gemini mengembalikan vocab yang tidak diminta: {raw.get('vocab')!r}.")
-        if key in received:
-            raise ValueError(f"Gemini menggandakan hasil untuk: {raw.get('vocab')}.")
-        received.add(key)
+        if isinstance(raw, dict):
+            received.setdefault(_normal_key(raw.get("vocab")), raw)  # unknown or repeated rows are ignored
+    if not set(received) & set(expected):
+        raise ValueError("Respons Gemini tidak memuat satu pun vocab yang diminta.")
 
-        source = expected[key]
-        item = dict(raw)
-        item["vocab"] = source["vocab"]
-        if _as_bool(item.get("needs_review", False)):
-            reject(source, str(item.get("review_note") or "AI menandai kata ini perlu diperiksa."))
-            continue
+    notes: list[dict] = []
+    flagged: list[dict] = []
+    for key, source in expected.items():
+        raw = received.get(key)
+        if raw is None:
+            note, reason, retry, previous = None, "Gemini tidak mengembalikan hasil untuk kata ini.", True, {}
+        else:
+            note, reason, retry = _build_note(raw, source, accent)
+            previous = _previous_answer(raw)
+        if note is None:
+            flagged.append(
+                {"vocab": source["vocab"], "phrase": source["phrase"], "reason": reason,
+                 "retry": retry, "previous": previous}
+            )
+        else:
+            notes.append(note)
+    return notes, flagged
 
-        missing = [field for field in required if not str(item.get(field, "")).strip()]
-        if missing:
-            reject(source, "Field wajib kosong: " + ", ".join(missing))
-            continue
 
-        phrase_en = str(item["phrase_en"]).strip()
-        if source["phrase"]:
-            phrase_en = source["phrase"]  # Preserve the user's exact example.
-        if not _find_vocab_match(phrase_en, source["vocab"]):
-            reject(source, "Vocabulary tidak ditemukan sebagai kata/frasa utuh di kalimat Inggris.")
-            continue
+# ─── Calling Gemini ──────────────────────────────────────────────────────────
+_RATE_LIMIT_HINTS = ("429", "resource_exhausted", "quota", "rate limit")
+_TRANSIENT_HINTS = (
+    "500", "502", "503", "504", "unavailable", "overloaded", "deadline", "timeout", "timed out",
+    "internal", "connection", "reset by peer",
+)
 
-        ipa = str(item["pronunciation_ipa"]).strip()
-        if not re.fullmatch(r"/[^/\r\n]+/", ipa):
-            reject(source, "Format IPA tidak valid; gunakan notasi di antara garis miring, misalnya /ˈwɜːd/.")
-            continue
 
-        phrase_id = str(item["phrase_id"]).strip()
-        markers = list(re.finditer(r"\[\[(.+?)\]\]", phrase_id, flags=re.S))
-        if phrase_id.count("[[") != 1 or phrase_id.count("]]" ) != 1 or len(markers) != 1:
-            reject(source, "Terjemahan harus memiliki tepat satu pasang penanda [[ ]].")
-            continue
-        marked_word = markers[0].group(1).strip()
-        if not marked_word.strip(_EDGE) or len(marked_word.split()) > 6:
-            reject(source, "Penanda terjemahan kosong atau terlalu panjang.")
-            continue
+def _first_line(exc: Exception) -> str:
+    """Short error text. Some exceptions (e.g. httpx timeouts) have an empty message, so never index blindly."""
+    text = str(exc).strip()
+    first = text.splitlines()[0] if text else ""
+    return (f"{type(exc).__name__}: {first}" if first else type(exc).__name__)[:240]
 
-        item["bold_word"] = marked_word
-        item["phrase_id"] = phrase_id
-        item["phrase_en"] = phrase_en
-        item["phrase"] = phrase_en
-        item["part_of_speech"] = str(item["part_of_speech"]).strip()
-        item["pronunciation_ipa"] = ipa
-        item["translation"] = str(item["translation"]).strip()
-        successful.append(item)
 
-    if received != set(expected):
-        missing = sorted(set(expected) - received)
-        raise ValueError("Hasil tidak memuat semua vocab: " + ", ".join(missing))
+def _retry_delay(exc: Exception, attempt: int) -> int:
+    """Seconds to wait before the next attempt: long for quota limits, medium for overload, short otherwise."""
+    text = f"{type(exc).__name__} {exc}".lower()
+    if any(hint in text for hint in _RATE_LIMIT_HINTS):
+        return 15 + attempt * 10
+    if any(hint in text for hint in _TRANSIENT_HINTS):
+        return 5 + attempt * 5
+    return 2
 
-    order = {_normal_key(item["vocab"]): index for index, item in enumerate(batch)}
-    successful.sort(key=lambda item: order[_normal_key(item["vocab"])])
-    flagged.sort(key=lambda item: order[_normal_key(item["vocab"])])
-    return successful, flagged
 
+def _request_batch(
+    batch: list[dict[str, str]], accent: str, feedback: dict[str, dict] | None = None
+) -> tuple[list[dict], list[dict]]:
+    """Ask Gemini about one batch and validate the answer. Raises RuntimeError once all attempts are used."""
+    prompt = build_prompt(batch, accent, feedback)
+    last_error = "Gemini tidak mengembalikan hasil yang valid."
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = gemini_client.models.generate_content(
+                model=MODEL_NAME,
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "max_output_tokens": 8192,
+                },
+            )
+            parsed = _parse_json(getattr(response, "text", None))
+            return _validate_batch(parsed, batch, accent)
+        except Exception as exc:  # network, quota, unreadable JSON ...
+            last_error = _first_line(exc)
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(_retry_delay(exc, attempt))
+    raise RuntimeError(last_error)
 
 
 def generate_cards(
@@ -300,91 +636,230 @@ def generate_cards(
     ipa_accent: str,
     batch_size: int = BATCH_SIZE,
 ) -> dict[str, list[dict]]:
-    """Generate only validated cards. Failed/review items remain New in the sheet."""
-    result: dict[str, list[dict]] = {"success": [], "failed": []}
-    batches = [
-        vocab_phrase_list[index : index + batch_size]
-        for index in range(0, len(vocab_phrase_list), batch_size)
-    ]
+    """Generate only validated cards. Failed/review items remain New in the sheet.
+
+    Round 0 asks Gemini for everything. Each repair round re-asks ONLY the cards that failed a check, together with
+    the exact problem. Cards that still fail are listed with a reason; cards whose only remaining problem is a soft
+    one (for example an incomplete highlight) are kept, with a warning, so a repair can never cost a card.
+    """
+    sources = [{"vocab": str(word).strip(), "phrase": str(phrase or "").strip()} for word, phrase in vocab_phrase_list]
+    by_key = {_normal_key(source["vocab"]): source for source in sources}
+    order = {key: position for position, key in enumerate(by_key)}
+    accepted: dict[str, dict] = {}
+    failures: dict[str, dict] = {}
+    feedback: dict[str, dict] = {}
+    pending = list(by_key.values())
     progress = st.progress(0.0)
     status = st.empty()
+    total_rounds = 1 + REPAIR_ROUNDS
 
-    for batch_index, batch_values in enumerate(batches):
-        batch = [
-            {"vocab": str(word).strip(), "phrase": str(phrase or "").strip()}
-            for word, phrase in batch_values
-        ]
-        names = ", ".join(item["vocab"] for item in batch)
-        status.info(f"⏳ Batch {batch_index + 1}/{len(batches)} — {names}")
-        prompt = _PROMPT.format(
-            accent=ipa_accent,
-            batch=json.dumps(batch, ensure_ascii=False),
-        )
+    for round_no in range(total_rounds):
+        if not pending:
+            break
+        last_round = round_no == total_rounds - 1
+        retry_next: list[dict] = []
+        batches = [pending[i : i + batch_size] for i in range(0, len(pending), batch_size)]
 
-        validated = False
-        last_error = "Gemini tidak mengembalikan hasil yang valid."
-        for attempt in range(MAX_RETRIES):
+        for batch_no, batch in enumerate(batches):
+            names = ", ".join(item["vocab"] for item in batch)
+            if round_no == 0:
+                status.info(f"⏳ Batch {batch_no + 1}/{len(batches)} — {names}")
+            else:
+                status.info(f"🔧 Perbaikan {round_no}/{REPAIR_ROUNDS} — {names}")
+
             try:
-                response = gemini_client.models.generate_content(
-                    model=MODEL_NAME,
-                    contents=prompt,
-                    config={
-                        "response_mime_type": "application/json",
-                        "max_output_tokens": 8192,
-                    },
-                )
-                parsed = _parse_json(getattr(response, "text", None))
-                good_items, flagged_items = _validate_batch(parsed, batch)
-                result["success"].extend(good_items)
-                result["failed"].extend(flagged_items)
-                validated = True
-                break
+                notes, flagged = _request_batch(batch, ipa_accent, feedback)
             except Exception as exc:
-                last_error = str(exc).splitlines()[0][:240] or last_error
-                error_text = str(exc).lower()
-                is_rate_limit = any(token in error_text for token in ("429", "resource_exhausted", "quota"))
-                if attempt < MAX_RETRIES - 1:
-                    time.sleep((15 + attempt * 10) if is_rate_limit else 2)
+                notes, flagged = [], []
+                for item in batch:
+                    # Keep an earlier, more specific validation reason if there is one.
+                    failures.setdefault(
+                        _normal_key(item["vocab"]),
+                        {"vocab": item["vocab"], "phrase": item["phrase"],
+                         "reason": f"Gagal diproses setelah {MAX_RETRIES} percobaan. {exc}"},
+                    )
 
-        if not validated:
-            for item in batch:
-                result["failed"].append({
-                    "vocab": item["vocab"],
-                    "phrase": item["phrase"],
-                    "reason": f"Gagal diproses setelah {MAX_RETRIES} percobaan. {last_error}",
-                })
+            for note in notes:
+                key = _normal_key(note["vocab"])
+                accepted[key] = note
+                failures.pop(key, None)
+                if note["soft"] and not last_round:
+                    feedback[key] = {"problem": " ".join(note["soft"]), "previous": _previous_answer(note)}
+                    retry_next.append(by_key[key])
 
-        progress.progress((batch_index + 1) / max(1, len(batches)))
-        if batch_index < len(batches) - 1:
-            time.sleep(1)
+            for item in flagged:
+                key = _normal_key(item["vocab"])
+                if key in accepted:
+                    continue  # an earlier version of this card (with only a soft problem) is still usable
+                failures[key] = {"vocab": item["vocab"], "phrase": item["phrase"], "reason": item["reason"]}
+                if item["retry"] and not last_round:
+                    feedback[key] = {"problem": item["reason"]}
+                    if item.get("previous"):
+                        feedback[key]["previous"] = item["previous"]
+                    retry_next.append(by_key[key])
+
+            if round_no == 0:
+                progress.progress((batch_no + 1) / max(1, len(batches)))
+            if batch_no < len(batches) - 1:
+                time.sleep(1)
+
+        pending = retry_next
+
+    for note in accepted.values():
+        note["warnings"] = list(note.get("soft") or [])
 
     progress.empty()
     status.empty()
-    return result
+    return {
+        "success": [accepted[key] for key in sorted(accepted, key=order.__getitem__)],
+        "failed": [failures[key] for key in sorted(failures, key=order.__getitem__) if key not in accepted],
+    }
+
+
+def apply_generation(df: pd.DataFrame, notes: list[dict]) -> pd.DataFrame:
+    """Mark generated words Done and keep AI-written examples so they survive a reset or reload."""
+    by_key = {_normal_key(note["vocab"]): note for note in notes}
+    updated = df.copy()
+    for index, row in updated.iterrows():
+        note = by_key.get(_normal_key(row["vocab"]))
+        if note is None:
+            continue
+        if not str(row["phrase"]).strip():
+            updated.at[index, "phrase"] = note["phrase"]
+        updated.at[index, "status"] = "Done"
+    return updated
 
 
 # ─── Build safe Anki HTML ────────────────────────────────────────────────────
-_MARK_RE = re.compile(r"\[\[(.+?)\]\]", re.S)
-_EDGE = " \t\n.,;:!?\"'“”‘’()…—"
 
 
-def _word_inflections(word: str) -> set[str]:
-    """Return conservative common inflections of a single English word."""
+def _regular_forms(word: str) -> set[str]:
+    """Conservative regular inflections of one English word.
+
+    Covers -s/-es, -ed, -ing, -er/-est, -ly, silent e (scope -> scoped, nicer), consonant + y (happy -> happier,
+    happily), final-consonant doubling (stop -> stopped), -c -> -ck (panicked), -f/-fe -> -ves and -man -> -men.
+    Forms that are not real words are harmless: they are only ever searched for, never shown."""
     word = (word or "").strip()
     if not word:
         return set()
+    low = word.lower()
     forms = {word}
-    forms.update(word + suffix for suffix in ("s", "es", "ed", "ing", "er", "est", "ly"))
-    if len(word) > 1 and word.endswith("e"):
+    if low.endswith("e"):
         stem = word[:-1]
-        forms.update(stem + suffix for suffix in ("d", "r", "ing", "able"))
-    if len(word) > 1 and word.endswith("y"):
+        forms.update(word + suffix for suffix in ("s", "d", "r", "rs", "st", "ly", "able"))
+        forms.update((stem + "ing", stem + "able"))
+        if low.endswith(("ee", "ye", "oe")):
+            forms.add(word + "ing")  # freeing, dyeing, toeing (not "freing")
+        elif low.endswith("ie"):
+            forms.add(word[:-2] + "ying")  # dying, lying, tying
+        if low.endswith("le") and len(low) > 3:
+            forms.add(stem + "y")  # gentle -> gently, simple -> simply
+        if low.endswith("fe"):
+            forms.add(word[:-2] + "ves")  # knife -> knives, life -> lives
+    else:
+        forms.update(word + suffix for suffix in ("s", "es", "ed", "ing", "er", "est", "ly"))
+        if low.endswith("f"):
+            forms.add(word[:-1] + "ves")  # wolf -> wolves, shelf -> shelves
+    if low.endswith("y") and len(low) > 1 and low[-2] not in "aeiou":
         stem = word[:-1]
-        forms.update(stem + suffix for suffix in ("ies", "ied", "ier", "iest"))
-    if len(word) > 2 and word[-1].isalpha() and word[-1] not in "aeiouwxy" and word[-2] in "aeiou":
+        forms.update(stem + suffix for suffix in ("ies", "ied", "ier", "iest", "ily"))  # happy -> happier, happily
+    if low.endswith("c"):
+        forms.update(word + suffix for suffix in ("ked", "king", "ky"))  # panic -> panicked, panicking
+    if low.endswith("ic"):
+        forms.add(word + "ally")  # basic -> basically
+    if len(low) > 2 and low[-1].isalpha() and low[-1] not in "aeiouwxy" and low[-2] in "aeiou":
         doubled = word + word[-1]
-        forms.update(doubled + suffix for suffix in ("ed", "ing", "er", "est"))
+        forms.update(doubled + suffix for suffix in ("ed", "ing", "er", "est"))  # stop -> stopped, annul -> annulled
+    if low.endswith("man"):
+        forms.add(word[:-3] + "men")  # woman -> women, gentleman -> gentlemen
     return forms
+
+
+# Irregular verbs: "base past [participle]". They matter for phrasal verbs (wring out -> wrung out) and for
+# example sentences the user typed himself, which must still be recognised when the vocab is the base form.
+_IRREGULAR_VERBS = """
+arise arose arisen; awake awoke awoken; be am is are was were been being; bear bore borne; beat beat beaten; become became;
+begin began begun; bend bent; bet bet; bind bound; bite bit bitten; bleed bled; blow blew blown; break broke broken;
+breed bred; bring brought; build built; burn burnt; burst burst; buy bought; cast cast; catch caught;
+choose chose chosen; cling clung; come came; cost cost; creep crept; cut cut; deal dealt; dig dug; do did done;
+draw drew drawn; dream dreamt; drink drank drunk; drive drove driven; eat ate eaten; fall fell fallen; feed fed;
+feel felt; fight fought; find found; flee fled; fling flung; fly flew flown; forbid forbade forbidden;
+forget forgot forgotten; forgive forgave forgiven; freeze froze frozen; get got gotten; give gave given;
+go went gone; grind ground; grow grew grown; hang hung; have has had having; hear heard; hide hid hidden; hit hit; hold held;
+hurt hurt; keep kept; kneel knelt; know knew known; lay laid; lead led; lean leant; leave left; lend lent; let let;
+lie lay lain; light lit; lose lost; make made; mean meant; meet met; mislead misled; overcome overcame; pay paid;
+put put; quit quit; read read; ride rode ridden; ring rang rung; rise rose risen; run ran; say said; see saw seen;
+seek sought; sell sold; send sent; set set; sew sewed sewn; shake shook shaken; shed shed; shine shone; shoot shot;
+show showed shown; shrink shrank shrunk; shut shut; sing sang sung; sink sank sunk; sit sat; sleep slept;
+slide slid; sling slung; speak spoke spoken; speed sped; spend spent; spin spun; spit spat; split split;
+spread spread; spring sprang sprung; stand stood; steal stole stolen; stick stuck; sting stung; stink stank stunk;
+stride strode; strike struck; strive strove striven; swear swore sworn; sweep swept; swell swelled swollen;
+swim swam swum; swing swung; take took taken; teach taught; tear tore torn; tell told; think thought;
+throw threw thrown; thrust thrust; tread trod trodden; undergo underwent undergone; understand understood;
+undo undid undone; upset upset; wake woke woken; wear wore worn; weave wove woven; weep wept; wet wet; win won;
+wind wound; withdraw withdrew withdrawn; wring wrung; write wrote written
+"""
+
+
+# Irregular noun plurals: "singular plural". (-man -> -men and -f/-fe -> -ves are handled by _regular_forms.)
+_IRREGULAR_PLURALS = """
+child children; person people; foot feet; tooth teeth; goose geese; mouse mice; louse lice; ox oxen;
+criterion criteria; phenomenon phenomena; bacterium bacteria; datum data; medium media; memorandum memoranda;
+curriculum curricula; stratum strata; millennium millennia; referendum referenda; addendum addenda; erratum errata;
+analysis analyses; crisis crises; thesis theses; hypothesis hypotheses; basis bases; diagnosis diagnoses;
+oasis oases; axis axes; synopsis synopses; emphasis emphases; synthesis syntheses; paralysis paralyses;
+stimulus stimuli; radius radii; fungus fungi; cactus cacti; nucleus nuclei; alumnus alumni; syllabus syllabi;
+larva larvae; vertebra vertebrae; alga algae; formula formulae; antenna antennae; index indices; matrix matrices;
+appendix appendices; vertex vertices; apex apices; genus genera; corpus corpora; cherub cherubim
+"""
+
+
+def _verb_forms(base: str) -> set[str]:
+    """Third-person and -ing forms of an irregular verb's base, spelled exactly (no 'beer' for 'be')."""
+    if base == "be":
+        return set()  # listed in full in the table
+    if re.search(r"(s|x|z|ch|sh|o)$", base):
+        forms = {base + "es"}
+    elif re.search(r"[^aeiou]y$", base):
+        forms = {base[:-1] + "ies"}
+    else:
+        forms = {base + "s"}
+    if base.endswith("ie"):
+        forms.add(base[:-2] + "ying")
+    elif base.endswith("e") and not base.endswith(("ee", "ye", "oe")):
+        forms.add(base[:-1] + "ing")
+    else:
+        forms.add(base + "ing")
+        if len(base) > 2 and base[-1] not in "aeiouwxy" and base[-2] in "aeiou" and base[-3] not in "aeiou":
+            forms.add(base + base[-1] + "ing")
+    return forms
+
+
+def _build_irregular_lookup() -> dict[str, set[str]]:
+    """form -> every form of the irregular word(s) it belongs to (a form shared by two rows gets both groups)."""
+    lookup: dict[str, set[str]] = {}
+    for table, extra in ((_IRREGULAR_VERBS, _verb_forms), (_IRREGULAR_PLURALS, lambda base: set())):
+        for row in table.split(";"):
+            forms = row.split()
+            if forms:
+                group = set(forms) | extra(forms[0])
+                for form in forms:
+                    lookup.setdefault(form, set()).update(group)
+    return lookup
+
+
+_IRREGULAR_LOOKUP = _build_irregular_lookup()
+
+
+def _word_inflections(word: str) -> set[str]:
+    """Return conservative common inflections of a single English word, irregular verbs and plurals included."""
+    word = (word or "").strip()
+    if not word:
+        return set()
+    irregular = _IRREGULAR_LOOKUP.get(word.casefold(), set())
+    if word.casefold() == "be":
+        return {word} | irregular  # all of its forms are irregular; suffix rules would only give bed, best, beer
+    return _regular_forms(word) | irregular
 
 
 def _find_vocab_match(text: str, vocab: str):
@@ -418,9 +893,9 @@ def _find_vocab_match(text: str, vocab: str):
 
 
 def _highlight_html(text: str, start: int, end: int) -> str:
-    safe_before = html.escape(text[:start])
-    safe_word = html.escape(text[start:end])
-    safe_after = html.escape(text[end:])
+    safe_before = _esc(text[:start])
+    safe_word = _esc(text[start:end])
+    safe_after = _esc(text[end:])
     return (
         f'{safe_before}<b><span style="color:{ORANGE};">{safe_word}</span></b>{safe_after}'
     )
@@ -434,7 +909,7 @@ def build_front(note: dict) -> str:
     match = _find_vocab_match(phrase, vocab)
     if match:
         return _highlight_html(phrase, match.start(), match.end())
-    return html.escape(phrase)
+    return _esc(phrase)
 
 
 def _bold_translation(phrase_id: str, bold_word: str = "") -> str:
@@ -451,13 +926,13 @@ def _bold_translation(phrase_id: str, bold_word: str = "") -> str:
         if core:
             leading = inner[: len(inner) - len(inner.lstrip(_EDGE))]
             trailing = inner[len(leading) + len(core) :]
-            before = html.escape(text[: marker.start()])
+            before = _esc(text[: marker.start()])
             middle = (
-                html.escape(leading)
-                + f'<b><span style="color:{ORANGE};">{html.escape(core)}</span></b>'
-                + html.escape(trailing)
+                _esc(leading)
+                + f'<b><span style="color:{ORANGE};">{_esc(core)}</span></b>'
+                + _esc(trailing)
             )
-            after = html.escape(text[marker.end() :])
+            after = _esc(text[marker.end() :])
             return before + middle + after
 
     # Fallback: exact phrase match only; safer to leave unbolded than guess.
@@ -467,7 +942,7 @@ def _bold_translation(phrase_id: str, bold_word: str = "") -> str:
         match = re.search(rf"(?<!\w){re.escape(word)}(?!\w)", plain, flags=re.I)
         if match:
             return _highlight_html(plain, match.start(), match.end())
-    return html.escape(plain)
+    return _esc(plain)
 
 
 def _back_sentence(note: dict) -> str:
@@ -513,12 +988,12 @@ def build_back(note: dict) -> str:
     if meta:
         parts.append(
             '<div style="margin:0 0 1.15em 0;line-height:1.5;">'
-            f"<b>{html.escape(meta)}</b></div>"
+            f"<b>{_esc(meta)}</b></div>"
         )
     if meaning:
         parts.append(
             '<div style="margin:0 0 1.35em 0;line-height:1.5;">'
-            f"<b>Meaning:</b> {html.escape(meaning)}</div>"
+            f"<b>Meaning:</b> {_esc(meaning)}</div>"
         )
     if translated_sentence:
         parts.append(
@@ -534,6 +1009,8 @@ def create_anki_tsv(notes: list[dict]) -> bytes:
     for note in notes:
         front = build_front(note).replace("\r", " ").replace("\n", " ").replace("\t", " ")
         back = build_back(note).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        if front.startswith("#"):
+            front = "&#35;" + front[1:]  # a line starting with # is a comment to Anki's importer: the card would vanish
         lines.append(f"{front}\t{back}")
     return ("\n".join(lines) + "\n").encode("utf-8")
 
@@ -547,7 +1024,7 @@ if "vocab_df" not in st.session_state:
 st.session_state.setdefault("csv_bytes", None)
 st.session_state.setdefault("preview_notes", [])
 st.session_state.setdefault("generation_failures", [])
-st.session_state.setdefault("generation_accent", "British English (UK)")
+st.session_state.setdefault("generation_save_error", "")
 
 
 # ─── Header and metrics ──────────────────────────────────────────────────────
@@ -769,6 +1246,26 @@ with tab_generate:
         else:
             st.error("Tidak ada kartu yang lolos validasi. Semua kata tetap berstatus New.")
 
+        if st.session_state.generation_save_error:
+            st.error(
+                "Kartu berhasil dibuat, tetapi perubahan belum dipastikan tersimpan ke Google Sheets. "
+                "Status tetap New di aplikasi; periksa worksheet sebelum mencoba lagi. "
+                f"Detail: {st.session_state.generation_save_error}"
+            )
+
+        auto_fixed = [note for note in st.session_state.preview_notes if note.get("fixes")]
+        if auto_fixed:
+            st.caption(f"🔧 {len(auto_fixed)} kartu diperbaiki otomatis (penanda, label POS, atau IPA diseragamkan).")
+
+        needs_look = [note for note in st.session_state.preview_notes if note.get("warnings")]
+        if needs_look:
+            with st.expander(f"👀 {len(needs_look)} kartu sebaiknya dicek manual", expanded=True):
+                for note in needs_look:
+                    st.markdown(
+                        f"**{_esc(note['vocab'])}** — {_esc(' '.join(note['warnings']))}",
+                        unsafe_allow_html=True,
+                    )
+
         if st.session_state.generation_failures:
             with st.expander(
                 f"⚠️ {len(st.session_state.generation_failures)} kata perlu dicoba lagi / diperiksa",
@@ -776,7 +1273,7 @@ with tab_generate:
             ):
                 for failure in st.session_state.generation_failures:
                     st.markdown(
-                        f"**{html.escape(failure['vocab'])}** — {html.escape(failure['reason'])}",
+                        f"**{_esc(failure['vocab'])}** — {_esc(failure['reason'])}",
                         unsafe_allow_html=True,
                     )
 
@@ -802,6 +1299,7 @@ with tab_generate:
             st.session_state.csv_bytes = None
             st.session_state.preview_notes = []
             st.session_state.generation_failures = []
+            st.session_state.generation_save_error = ""
             st.rerun()
 
     else:
@@ -819,7 +1317,7 @@ with tab_generate:
             st.subheader("Generate Anki Cards")
             ipa_accent = st.selectbox(
                 "IPA accent",
-                ["British English (UK)", "American English (US)"],
+                ACCENTS,
                 index=0,
                 help="Pilih satu aksen agar notasi IPA konsisten dalam satu batch.",
             )
@@ -852,29 +1350,17 @@ with tab_generate:
                     st.session_state.generation_failures = failed_items
                     st.session_state.csv_bytes = create_anki_tsv(success_notes) if success_notes else None
 
+                    st.session_state.generation_save_error = ""
                     if success_notes:
-                        updated = st.session_state.vocab_df.copy()
-                        successful_words = {_normal_key(note["vocab"]) for note in success_notes}
-                        for index, row in updated.iterrows():
-                            if _normal_key(row["vocab"]) in successful_words:
-                                # Save AI-created examples so they remain available after reset/reload.
-                                matching_note = next(
-                                    note for note in success_notes
-                                    if _normal_key(note["vocab"]) == _normal_key(row["vocab"])
-                                )
-                                if not str(row["phrase"]).strip():
-                                    updated.at[index, "phrase"] = matching_note["phrase"]
-                                updated.at[index, "status"] = "Done"
-
                         try:
-                            st.session_state.vocab_df = save_vocab(updated)
-                        except Exception as exc:
-                            # Keep cards downloadable, but do not claim status was saved.
-                            st.error(
-                                "Kartu berhasil dibuat, tetapi perubahan belum dipastikan tersimpan "
-                                "ke Google Sheets. Status tetap New di aplikasi; periksa worksheet "
-                                f"sebelum mencoba lagi. Detail: {exc}"
+                            # Marks the words Done and stores AI-written examples so they survive a reset/reload.
+                            st.session_state.vocab_df = save_vocab(
+                                apply_generation(st.session_state.vocab_df, success_notes)
                             )
+                        except Exception as exc:
+                            # Keep the cards downloadable, but never claim the status was saved. The message goes
+                            # into session_state because the st.rerun() below would wipe an st.error shown here.
+                            st.session_state.generation_save_error = str(exc) or type(exc).__name__
                     st.rerun()
             else:
                 st.warning("Pilih minimal satu kata.")
