@@ -6,13 +6,13 @@ Front: English example sentence with the target vocabulary highlighted in orange
 Back: dashed divider, POS, IPA, short meaning, and Indonesian translation (English sentence is not repeated).
 Output: UTF-8 tab-separated .txt file for Anki Basic note type.
 
-Quality control (every Gemini answer is checked before it becomes a card):
+Quality control (generation + independent AI language review before export):
   * the orange Indonesian highlight must cover the WHOLE equivalent of the vocabulary (never half a phrase,
     never half a word) and must match the "Meaning" line;
   * POS labels and IPA are normalised to one house style (Title Case labels; /…/ without syllable dots,
     "e" not "ɛ", r-less British or rhotic American);
-  * cards that fail a check are sent back to Gemini with the exact problem (REPAIR_ROUNDS), and only then
-    left as "New" with a visible reason.
+  * generation results pass structural checks and targeted repair rounds; a second AI reviewer then improves
+    genuinely awkward language while preserving original cards if the reviewer fails.
 
 Required Streamlit secrets:
   GEMINI_API_KEY = "..."
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import re
 import time
 import unicodedata
@@ -47,10 +48,12 @@ st.set_page_config(page_title="📚 Vocab App", layout="centered", page_icon="�
 COLUMNS = ["vocab", "phrase", "status"]
 BATCH_SIZE = 10
 MAX_RETRIES = 3        # attempts per Gemini request (network / rate-limit / unreadable JSON)
-REPAIR_ROUNDS = 2      # extra passes that re-ask Gemini only for cards that failed a quality check
+REPAIR_ROUNDS = 2      # extra passes that re-ask Gemini only for cards that failed a structural check
+REVIEW_MAX_RETRIES = 2  # reviewer retries; original cards are kept if review still fails
 ORANGE = "#E67E22"
 ACCENTS = ["British English (UK)", "American English (US)"]
 DEFAULT_ACCENT = ACCENTS[0]
+logger = logging.getLogger(__name__)
 
 # Shared text helpers (defined up here so every function below can rely on them).
 _MARK_RE = re.compile(r"\[\[(.+?)\]\]", re.S)
@@ -170,12 +173,22 @@ MAKNA
   persis seperti ditulis (bentuk -s/-ed/-ing boleh).
 - Jangan mengarang arti untuk kata yang tidak dikenali, kemungkinan salah eja, nama diri, atau konteks yang
   kurang. Tandai needs_review=true dan jelaskan alasannya. Jangan menyimpulkan makna hanya dari kemiripan ejaan.
-- Terjemahan harus lazim, sederhana, dan enak di telinga penutur Indonesia sehari-hari: bukan kata demi kata,
-  bukan bahasa kuno atau kaku. Samakan tingkat rasa bahasa aslinya (kasar/slang/formal).
-  Hindari konstruksi janggal: "para orang", "miliknya" yang tidak perlu, mengulang kata yang sama
-  ("panas ... panas"), atau kata benda yang dipaksa berimbuhan ("berprestise"). Jika padanan kamus terdengar
-  aneh di kalimat itu, pakai kata yang memang dipakai orang Indonesia di situasi yang sama.
-- Pilih arti yang cocok dengan konteks kalimat, bukan arti yang paling harfiah.
+- PRIORITAS UTAMA: hasil Bahasa Indonesia harus terasa seperti kalimat yang biasa ditulis atau diucapkan orang
+  Indonesia, bukan seperti terjemahan mesin atau kamus. Sederhana, jelas, dan langsung dipahami.
+- Terjemahkan MAKNA kalimat, bukan urutan kata bahasa Inggris. Bebas mengubah susunan kalimat, bentuk kata,
+  atau memakai ungkapan Indonesia yang lebih biasa selama maksudnya tetap sama.
+- Pilih kata sehari-hari yang paling sederhana. Hindari pilihan yang terlalu formal, kaku, kuno, atau bertele-tele
+  bila ada pilihan yang lebih natural. Jangan memaksakan padanan kamus jika hasilnya terdengar aneh.
+- Hindari pengulangan dan frasa janggal seperti "memiliki bulu yang kasar dan berbulu". Lebih baik
+  "bulunya kasar dan lebat". Contoh lain: "They swore allegiance to the king" →
+  "Mereka bersumpah setia kepada raja"; "She walked in, exuding confidence" →
+  "Dia masuk dengan penuh percaya diri"; "The bridge was rickety" →
+  "Jembatan itu reyot/goyah".
+- Untuk idiom dan phrasal verb, terjemahkan maksud ungkapannya secara utuh, bukan arti tiap kata.
+- translation adalah padanan singkat yang paling mudah dipahami (biasanya 1–4 kata), bukan definisi kamus.
+  Boleh memakai bentuk dasar di translation dan bentuk berimbuhan yang natural di phrase_id.
+- Samakan tingkat rasa bahasa aslinya (kasar/slang/formal). Jangan membuat kalimat Indonesia jauh lebih formal
+  daripada kalimat Inggrisnya.
 
 FIELD (semua wajib ada)
 - vocab: salin persis dari input.
@@ -218,6 +231,56 @@ alasan tersebut dan field "previous" berisi jawaban lama. Perbaiki masalahnya, t
 
 CEK AKHIR untuk setiap objek sebelum menjawab: (1) seluruh translation ada di dalam [[ ]]; (2) bold_word sama
 dengan isi [[ ]]; (3) IPA seragam dan tanpa titik; (4) label POS dari daftar; (5) kalimat Indonesia terdengar natural.
+
+INPUT JSON:
+{batch}
+"""
+
+
+# Stage 2: a separate language editor reviews already-generated cards. The reviewer is instructed
+# to make only worthwhile corrections and to prefer ordinary, easy Indonesian over literal wording.
+_REVIEW_PROMPT = """Kamu adalah editor bahasa Inggris–Indonesia yang sangat peka terhadap kalimat yang terdengar kaku.
+Tugasmu adalah MEMERIKSA dan, bila memang ada masalah, MEMPERBAIKI kartu yang sudah dibuat.
+Balas HANYA dengan satu JSON array, tepat satu objek untuk setiap item input dan dalam urutan yang sama.
+Jangan menambah, menghilangkan, atau menggabungkan kartu. Jangan beri komentar di luar JSON.
+
+PRIORITAS BAHASA INDONESIA:
+- Terjemahan harus sederhana, lancar, dan terdengar seperti tulisan orang Indonesia sehari-hari.
+- Jangan menerjemahkan kata demi kata atau mempertahankan susunan bahasa Inggris jika hasilnya kaku.
+- Pilih kata umum yang mudah dipahami. Jangan memilih kata formal/akademis jika kata sederhana sudah cukup.
+- Makna boleh mendekati selama inti konteksnya tepat dan kalimat Indonesianya natural.
+- Hindari pengulangan, frasa mubazir, dan konstruksi yang tidak biasa dipakai penutur Indonesia.
+- Jangan mengubah kalimat yang sudah bagus hanya demi variasi. Edit hanya bila ada masalah nyata.
+
+PERIKSA SETIAP KARTU:
+1. Grammar dan kewajaran phrase_en; perbaiki bila benar-benar salah atau terdengar tidak natural.
+2. Vocab tetap menjadi kata/ungkapan yang dipelajari dan harus muncul utuh di phrase_en (bentuk gramatikal seperti -s/-ed/-ing boleh).
+3. Makna vocab harus cocok dengan konteks phrase_en; jangan memilih arti kamus yang tidak sesuai.
+4. Part of speech harus cocok dengan fungsi vocab di phrase_en.
+5. IPA harus konsisten dengan aksen {accent}. Perbaiki hanya bila yakin; bila ragu, pertahankan IPA yang sudah ada, jangan mengarang.
+6. translation harus singkat, sederhana, dan mudah dimengerti.
+7. phrase_id harus berupa kalimat Indonesia yang natural, bukan terjemahan literal. Boleh mengubah susunan kalimat.
+8. phrase_id wajib memiliki tepat satu pasang [[...]] yang menandai padanan vocab secara utuh di dalam kalimat Indonesia.
+9. bold_word harus sama persis dengan isi [[...]]. Penandaan tidak boleh memotong kata atau hanya menandai sebagian frasa.
+10. translation dan bagian yang ditandai harus memiliki makna yang sama, tetapi bentuknya boleh berubah karena imbuhan atau susunan kalimat.
+
+PENTING:
+- Pertahankan semua bagian yang sudah benar. Jangan menulis ulang kalimat Inggris atau Indonesia yang sebenarnya sudah natural.
+- Jangan mengubah target vocabulary menjadi sinonim lain.
+- Jika phrase_en yang diberikan sudah benar dan natural, salin persis.
+- Tidak perlu mengejar terjemahan akademis atau 100% harfiah. Utamakan makna yang jelas dan bahasa Indonesia yang enak dibaca.
+- Jangan menulis catatan reviewer ke dalam field kartu.
+
+FIELD OUTPUT untuk setiap objek:
+- vocab: salin persis dari input.
+- part_of_speech
+- pronunciation_ipa
+- translation
+- phrase_en
+- phrase_id
+- bold_word
+- needs_review: true hanya jika ada ketidakpastian yang nyata; selain itu false.
+- review_note: alasan singkat bila needs_review=true; selain itu string kosong.
 
 INPUT JSON:
 {batch}
@@ -631,6 +694,140 @@ def _request_batch(
     raise RuntimeError(last_error)
 
 
+_REVIEW_FIELDS = (
+    "part_of_speech", "pronunciation_ipa", "translation", "phrase_en", "phrase_id", "bold_word"
+)
+
+
+def _review_prompt(batch: list[dict], accent: str) -> str:
+    payload = []
+    for note in batch:
+        payload.append({
+            "vocab": str(note.get("vocab", "")),
+            "part_of_speech": str(note.get("part_of_speech", "")),
+            "pronunciation_ipa": str(note.get("pronunciation_ipa", "")),
+            "translation": str(note.get("translation", "")),
+            "phrase_en": str(note.get("phrase_en") or note.get("phrase") or ""),
+            "phrase_id": str(note.get("phrase_id", "")),
+            "bold_word": str(note.get("bold_word", "")),
+        })
+    return _REVIEW_PROMPT.replace("{accent}", accent).replace(
+        "{batch}", json.dumps(payload, ensure_ascii=False)
+    )
+
+
+def _request_review_batch(batch: list[dict], accent: str) -> tuple[list[dict], list[dict]]:
+    """Review one batch. Structural/JSON failures are retried; item-level failures are handled per card."""
+    prompt = _review_prompt(batch, accent)
+    review_sources = [{"vocab": str(note.get("vocab", "")), "phrase": ""} for note in batch]
+    last_error = "Respons reviewer tidak valid."
+    for attempt in range(REVIEW_MAX_RETRIES):
+        try:
+            response = gemini_client.models.generate_content(
+                model=MODEL_NAME,
+                contents=prompt,
+                config={"response_mime_type": "application/json", "max_output_tokens": 8192},
+            )
+            parsed = _parse_json(getattr(response, "text", None))
+            return _validate_batch(parsed, review_sources, accent)
+        except Exception as exc:
+            last_error = _first_line(exc)
+            if attempt < REVIEW_MAX_RETRIES - 1:
+                time.sleep(_retry_delay(exc, attempt))
+    raise RuntimeError(last_error)
+
+
+def _review_changes(original: dict, revised: dict) -> list[str]:
+    labels = {
+        "part_of_speech": "kelas kata",
+        "pronunciation_ipa": "IPA",
+        "translation": "padanan singkat",
+        "phrase_en": "kalimat Inggris",
+        "phrase_id": "terjemahan Indonesia",
+    }
+    return [labels[key] for key in labels if str(original.get(key, "")).strip() != str(revised.get(key, "")).strip()]
+
+
+def review_cards(
+    notes: list[dict], accent: str, batch_size: int = BATCH_SIZE
+) -> list[dict]:
+    """Stage 2: review generated cards. Any failed/invalid review falls back to that original card.
+
+    The input order and count are preserved. A reviewer failure is never allowed to remove a usable generated card.
+    """
+    if not notes:
+        return []
+
+    reviewed_by_key: dict[str, dict] = {}
+    batches = [notes[i:i + max(1, batch_size)] for i in range(0, len(notes), max(1, batch_size))]
+    progress = st.progress(0.0)
+    status = st.empty()
+
+    for batch_no, batch in enumerate(batches, start=1):
+        names = ", ".join(str(note.get("vocab", "")) for note in batch)
+        status.info(f"📝 AI language review {batch_no}/{len(batches)} — {names}")
+        try:
+            validated, flagged = _request_review_batch(batch, accent)
+            valid_by_key = {_normal_key(note.get("vocab")): note for note in validated}
+            flagged_by_key = {_normal_key(item.get("vocab")): item for item in flagged}
+
+            for original in batch:
+                key = _normal_key(original.get("vocab"))
+                revised = valid_by_key.get(key)
+                if revised is None:
+                    issue = flagged_by_key.get(key, {}).get("reason", "Reviewer tidak mengembalikan kartu yang valid.")
+                    fallback = dict(original)
+                    fallback["review_status"] = "original_preserved"
+                    fallback["review_warning"] = f"AI review tidak berhasil: {issue}. Kartu hasil generate tetap dipakai."
+                    fallback["warnings"] = list(dict.fromkeys(
+                        list(fallback.get("warnings", [])) + [fallback["review_warning"]]
+                    ))
+                    reviewed_by_key[key] = fallback
+                    logger.warning("AI review skipped for %s: %s", original.get("vocab"), issue)
+                    continue
+
+                # _validate_batch uses the same safe checks as generation, but a blank source phrase
+                # allows the reviewer to correct an unnatural/incorrect example sentence when needed.
+                final_note = dict(original)
+                for field in _REVIEW_FIELDS:
+                    if field in revised:
+                        final_note[field] = revised[field]
+                final_note["phrase"] = revised.get("phrase_en") or revised.get("phrase") or original.get("phrase", "")
+                changes = _review_changes(original, final_note)
+                final_note["review_status"] = "reviewed"
+                final_note["review_changes"] = changes
+                final_note["review_warning"] = ""
+                final_note["fixes"] = list(dict.fromkeys(
+                    list(original.get("fixes", [])) + (["AI review: " + ", ".join(changes)] if changes else [])
+                ))
+                final_note["soft"] = list(revised.get("soft", []))
+                # Revalidation after review supersedes the generation-stage soft warnings.
+                final_note["warnings"] = list(dict.fromkeys(final_note["soft"]))
+                reviewed_by_key[key] = final_note
+
+        except Exception as exc:
+            message = _first_line(exc)
+            for original in batch:
+                key = _normal_key(original.get("vocab"))
+                fallback = dict(original)
+                fallback["review_status"] = "original_preserved"
+                fallback["review_warning"] = f"AI review gagal ({message}); kartu hasil generate tetap dipakai."
+                fallback["warnings"] = list(dict.fromkeys(
+                    list(fallback.get("warnings", [])) + [fallback["review_warning"]]
+                ))
+                reviewed_by_key[key] = fallback
+                logger.warning("AI review failed for %s; original card retained: %s", original.get("vocab"), message)
+
+        progress.progress(batch_no / max(1, len(batches)))
+        if batch_no < len(batches):
+            time.sleep(0.5)
+
+    progress.empty()
+    status.empty()
+    # Return exactly one card per original input, preserving its original order.
+    return [reviewed_by_key.get(_normal_key(note.get("vocab")), dict(note)) for note in notes]
+
+
 def generate_cards(
     vocab_phrase_list: list[list[str]],
     ipa_accent: str,
@@ -710,8 +907,13 @@ def generate_cards(
 
     progress.empty()
     status.empty()
+
+    # Stage 2: an independent language reviewer improves awkward English/Indonesian only when needed.
+    # review_cards() always returns the same number and order of generated cards, even on API failure.
+    generated_notes = [accepted[key] for key in sorted(accepted, key=order.__getitem__)]
+    reviewed_notes = review_cards(generated_notes, ipa_accent, batch_size=batch_size)
     return {
-        "success": [accepted[key] for key in sorted(accepted, key=order.__getitem__)],
+        "success": reviewed_notes,
         "failed": [failures[key] for key in sorted(failures, key=order.__getitem__) if key not in accepted],
     }
 
@@ -724,8 +926,10 @@ def apply_generation(df: pd.DataFrame, notes: list[dict]) -> pd.DataFrame:
         note = by_key.get(_normal_key(row["vocab"]))
         if note is None:
             continue
-        if not str(row["phrase"]).strip():
-            updated.at[index, "phrase"] = note["phrase"]
+        reviewed_phrase = str(note.get("phrase_en") or note.get("phrase") or "").strip()
+        if reviewed_phrase:
+            # Keep a corrected natural example in Sheets so it survives refresh/reset/regeneration.
+            updated.at[index, "phrase"] = reviewed_phrase
         updated.at[index, "status"] = "Done"
     return updated
 
@@ -1255,7 +1459,11 @@ with tab_generate:
 
         auto_fixed = [note for note in st.session_state.preview_notes if note.get("fixes")]
         if auto_fixed:
-            st.caption(f"🔧 {len(auto_fixed)} kartu diperbaiki otomatis (penanda, label POS, atau IPA diseragamkan).")
+            st.caption(f"🔧 {len(auto_fixed)} kartu mendapat perbaikan otomatis atau sentuhan dari AI reviewer.")
+
+        reviewer_fallbacks = [note for note in st.session_state.preview_notes if note.get("review_status") == "original_preserved"]
+        if reviewer_fallbacks:
+            st.warning(f"AI review gagal untuk {len(reviewer_fallbacks)} kartu. Kartu hasil generate asli tetap dipakai dan tidak dihapus.")
 
         needs_look = [note for note in st.session_state.preview_notes if note.get("warnings")]
         if needs_look:
@@ -1315,6 +1523,7 @@ with tab_generate:
             )
         else:
             st.subheader("Generate Anki Cards")
+            st.caption("Alur: AI generation → AI language review → validasi → Anki TSV. Terjemahan Indonesia diprioritaskan agar simpel dan natural.")
             ipa_accent = st.selectbox(
                 "IPA accent",
                 ACCENTS,
