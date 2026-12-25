@@ -1024,6 +1024,21 @@ def apply_generation(df: pd.DataFrame, notes: list[dict]) -> pd.DataFrame:
     return updated
 
 
+def mark_exported_done() -> None:
+    """Runs when Download is pressed: only then are the exported words marked Done.
+
+    If the session is lost before that (phone switches apps, page refresh, app restart), the words are still New.
+    """
+    try:
+        load_vocab.clear()  # Start from the latest sheet so outside edits are not overwritten.
+        st.session_state.vocab_df = save_vocab(
+            apply_generation(load_vocab(), st.session_state.preview_notes)
+        )
+        st.session_state.generation_save_error = ""
+    except Exception as exc:
+        st.session_state.generation_save_error = str(exc) or type(exc).__name__
+
+
 # ─── Build safe Anki HTML ────────────────────────────────────────────────────
 
 
@@ -1316,6 +1331,7 @@ def create_anki_tsv(notes: list[dict]) -> bytes:
 if "vocab_df" not in st.session_state:
     st.session_state.vocab_df = load_vocab().copy()
 st.session_state.setdefault("csv_bytes", None)
+st.session_state.setdefault("export_name", "")
 st.session_state.setdefault("preview_notes", [])
 st.session_state.setdefault("generation_failures", [])
 st.session_state.setdefault("generation_save_error", "")
@@ -1349,7 +1365,7 @@ metric2.metric("New ✨", new_count)
 metric3.metric("Done ✅", done_count)
 
 tab_add, tab_vocab, tab_generate = st.tabs(
-    ["➕ Add", f"📖 Vocabulary ({total})", f"📇 Generate ({new_count} New)"]
+    ["➕ Add", "📖 Vocabulary", "📇 Generate"]
 )
 
 
@@ -1530,20 +1546,25 @@ with tab_generate:
             st.download_button(
                 "📥 Download Anki TSV (.txt)",
                 data=st.session_state.csv_bytes,
-                file_name=f"vocab_anki_{datetime.now().strftime('%Y%m%d_%H%M')}.txt",
+                file_name=st.session_state.export_name,
                 mime="text/plain",
+                on_click=mark_exported_done,
                 use_container_width=True,
             )
+            st.info("Status kata baru jadi Done setelah tombol Download ditekan.")
             st.caption(
                 "Impor ke Anki: File → Import → pilih file → separator Tab → aktifkan Allow HTML."
             )
         else:
-            st.error("Tidak ada kartu yang lolos validasi. Semua kata tetap berstatus New.")
+            st.error(
+                f"{len(st.session_state.generation_failures)} kata yang diproses tidak lolos validasi "
+                "dan tetap New. Kata lain tidak berubah."
+            )
 
         if st.session_state.generation_save_error:
             st.error(
                 "Kartu berhasil dibuat, tetapi perubahan belum dipastikan tersimpan ke Google Sheets. "
-                "Status tetap New di aplikasi; periksa worksheet sebelum mencoba lagi. "
+                "Tekan Download sekali lagi untuk mencoba menyimpan status. "
                 f"Detail: {st.session_state.generation_save_error}"
             )
 
@@ -1649,17 +1670,9 @@ with tab_generate:
                     st.session_state.generation_failures = failed_items
                     st.session_state.csv_bytes = create_anki_tsv(success_notes) if success_notes else None
 
+                    st.session_state.export_name = f"vocab_anki_{datetime.now().strftime('%Y%m%d_%H%M')}.txt"
+                    # Words are NOT marked Done here; see mark_exported_done().
                     st.session_state.generation_save_error = ""
-                    if success_notes:
-                        try:
-                            # Marks the words Done and stores AI-written examples so they survive a reset/reload.
-                            st.session_state.vocab_df = save_vocab(
-                                apply_generation(st.session_state.vocab_df, success_notes)
-                            )
-                        except Exception as exc:
-                            # Keep the cards downloadable, but never claim the status was saved. The message goes
-                            # into session_state because the st.rerun() below would wipe an st.error shown here.
-                            st.session_state.generation_save_error = str(exc) or type(exc).__name__
                     st.rerun()
             else:
                 st.warning("Pilih minimal satu kata.")
