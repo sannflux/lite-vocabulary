@@ -51,6 +51,7 @@ BATCH_SIZE = 10
 MAX_RETRIES = 3        # attempts per Gemini request (network / rate-limit / unreadable JSON)
 REPAIR_ROUNDS = 2      # extra passes that re-ask Gemini only for cards that failed a structural check
 REVIEW_MAX_RETRIES = 2  # reviewer retries; original cards are kept if review still fails
+MAX_OUTPUT_TOKENS = 32768  # thinking models spend part of this budget, so 8192 could truncate the JSON
 ORANGE = "#E67E22"
 ACCENTS = ["British English (UK)", "American English (US)"]
 DEFAULT_ACCENT = ACCENTS[0]
@@ -245,6 +246,30 @@ def _generate_content_with_key_rotation(prompt: str, config: dict):
 
 
 # ─── AI instructions ─────────────────────────────────────────────────────────
+# Shared by the generator and the reviewer, so both judge Indonesian by the same rules.
+_STYLE_RULES = """GAYA BAHASA INDONESIA (PRIORITAS UTAMA): SIMPEL, PADAT, UMUM
+- Pakai kata yang memang biasa dipakai orang Indonesia sehari-hari dan langsung dimengerti anak SMP. Kalau ada
+  beberapa pilihan, ambil yang paling umum dan paling pendek. Bahasanya wajar: tidak kaku, tidak gaul.
+- Terjemahkan maksudnya, bukan kata per kata. Idiom dan phrasal verb: ambil maksud utuhnya.
+- Jangan pakai kata sastra, kata kamus yang jarang dipakai, atau gabungan kata karangan sendiri.
+- Jangan menyisakan kata Inggris, termasuk yang diberi imbuhan.
+- Jangan menambah informasi yang tidak ada di kalimat Inggris, dan jangan mengulang frasa yang sama.
+- Subjek dan kata kerja harus masuk akal dalam bahasa Indonesia ("tatapan" tidak bisa "menoleh").
+- Samakan rasa bahasa aslinya; jangan jauh lebih formal daripada kalimat Inggrisnya.
+- translation: 1–2 kata, maksimal 3. Satu arti saja, bukan definisi.
+Contoh arti yang ANEH → yang BENAR:
+- adjourned: "diskors" → "ditunda"
+- bittersweet: "haru biru" → "sedih tapi manis"
+- disowned: "didisown" → "tidak diakui keluarga"
+- drag someone down: "menjatuhkan orang lain" → "jadi beban"
+- leering: "penuh godaan bernafsu" → "genit"
+- spat a stream of abuse: "muntahkan deretan kata kasar" → "memaki-maki"
+- squeeze out (pengakuan): "memeras keluar" → "susah payah mengucapkan"
+- squirm: "liuk-liuk" → "gelisah"
+- trailed off: "melemah" → "makin pelan"
+"""
+
+
 # Placeholders {accent}, {examples}, {batch} are filled with str.replace (not str.format),
 # so JSON braces in the examples never need escaping.
 _PROMPT = """Kamu adalah penyusun kartu kosakata Inggris–Indonesia yang teliti, untuk penutur asli Indonesia.
@@ -257,23 +282,8 @@ MAKNA
   persis seperti ditulis (bentuk -s/-ed/-ing boleh).
 - Jangan mengarang arti untuk kata yang tidak dikenali, kemungkinan salah eja, nama diri, atau konteks yang
   kurang. Tandai needs_review=true dan jelaskan alasannya. Jangan menyimpulkan makna hanya dari kemiripan ejaan.
-- PRIORITAS UTAMA: hasil Bahasa Indonesia harus terasa seperti kalimat yang biasa ditulis atau diucapkan orang
-  Indonesia, bukan seperti terjemahan mesin atau kamus. Sederhana, jelas, dan langsung dipahami.
-- Terjemahkan MAKNA kalimat, bukan urutan kata bahasa Inggris. Bebas mengubah susunan kalimat, bentuk kata,
-  atau memakai ungkapan Indonesia yang lebih biasa selama maksudnya tetap sama.
-- Pilih kata sehari-hari yang paling sederhana. Hindari pilihan yang terlalu formal, kaku, kuno, atau bertele-tele
-  bila ada pilihan yang lebih natural. Jangan memaksakan padanan kamus jika hasilnya terdengar aneh.
-- Hindari pengulangan dan frasa janggal seperti "memiliki bulu yang kasar dan berbulu". Lebih baik
-  "bulunya kasar dan lebat". Contoh lain: "They swore allegiance to the king" →
-  "Mereka bersumpah setia kepada raja"; "She walked in, exuding confidence" →
-  "Dia masuk dengan penuh percaya diri"; "The bridge was rickety" →
-  "Jembatan itu reyot/goyah".
-- Untuk idiom dan phrasal verb, terjemahkan maksud ungkapannya secara utuh, bukan arti tiap kata.
-- translation adalah padanan singkat yang paling mudah dipahami (biasanya 1–4 kata), bukan definisi kamus.
-  Boleh memakai bentuk dasar di translation dan bentuk berimbuhan yang natural di phrase_id.
-- Samakan tingkat rasa bahasa aslinya (kasar/slang/formal). Jangan membuat kalimat Indonesia jauh lebih formal
-  daripada kalimat Inggrisnya.
 
+{style}
 FIELD (semua wajib ada)
 - vocab: salin persis dari input.
 - part_of_speech: SATU label dari daftar ini, selalu berawalan kapital: Noun, Verb, Adjective, Adverb,
@@ -290,8 +300,6 @@ FIELD (semua wajib ada)
   Satu aksen saja per hasil; jangan mencampur simbol British dan American.
   Periksa bunyi akhiran: -s setelah konsonan tak bersuara = /s/ (wimps = /wɪmps/); -ed = /t/, /d/, atau /ɪd/;
   huruf g bisa dibaca /dʒ/ (wager).
-- translation: arti utama dalam Bahasa Indonesia, 1–4 kata, tanpa tanda kurung atau garis miring.
-  Ini harus kata/frasa yang benar-benar dipakai di phrase_id.
 - phrase_en: salin phrase input persis bila tidak kosong; jika kosong, kalimat contoh barumu.
 - phrase_id: terjemahan natural dari phrase_en. Tulis kalimat Indonesia yang wajar DULU, lalu bungkus SELURUH
   padanan vocab di dalamnya dengan tepat SATU pasang [[ ]].
@@ -301,8 +309,11 @@ FIELD (semua wajib ada)
   • Isi [[ ]] harus sama dengan translation, kecuali berubah karena imbuhan, bentuk pasif, atau jamak.
     Jangan memasukkan tanda baca atau kata lain di luar padanan.
 - bold_word: isi [[ ]] tanpa kurung siku.
+- translation: arti singkat dari bagian yang ditandai di phrase_id (boleh bentuk dasarnya), 1–2 kata,
+  maksimal 3, tanpa tanda kurung atau garis miring.
 - needs_review: true bila ejaan, identitas kata, atau maknanya tidak cukup pasti; selain itu false.
 - review_note: alasan singkat bila needs_review=true; selain itu string kosong.
+Tulis field sesuai urutan di contoh: susun phrase_id dulu, baru ambil translation dari bagian yang ditandai.
 
 CONTOH FORMAT (pola saja, jangan disalin isinya)
 Input contoh:
@@ -314,7 +325,8 @@ PERBAIKAN: bila sebuah item input punya field "problem", jawaban sebelumnya untu
 alasan tersebut dan field "previous" berisi jawaban lama. Perbaiki masalahnya, tetap patuhi semua aturan di atas.
 
 CEK AKHIR untuk setiap objek sebelum menjawab: (1) seluruh translation ada di dalam [[ ]]; (2) bold_word sama
-dengan isi [[ ]]; (3) IPA seragam dan tanpa titik; (4) label POS dari daftar; (5) kalimat Indonesia terdengar natural.
+dengan isi [[ ]]; (3) IPA seragam dan tanpa titik; (4) label POS dari daftar; (5) kalimat Indonesia terdengar natural;
+(6) semua kata Indonesianya umum dipakai. Kalau ada yang terasa aneh, ganti.
 
 INPUT JSON:
 {batch}
@@ -328,13 +340,10 @@ Tugasmu adalah MEMERIKSA dan, bila memang ada masalah, MEMPERBAIKI kartu yang su
 Balas HANYA dengan satu JSON array, tepat satu objek untuk setiap item input dan dalam urutan yang sama.
 Jangan menambah, menghilangkan, atau menggabungkan kartu. Jangan beri komentar di luar JSON.
 
-PRIORITAS BAHASA INDONESIA:
-- Terjemahan harus sederhana, lancar, dan terdengar seperti tulisan orang Indonesia sehari-hari.
-- Jangan menerjemahkan kata demi kata atau mempertahankan susunan bahasa Inggris jika hasilnya kaku.
-- Pilih kata umum yang mudah dipahami. Jangan memilih kata formal/akademis jika kata sederhana sudah cukup.
-- Makna boleh mendekati selama inti konteksnya tepat dan kalimat Indonesianya natural.
-- Hindari pengulangan, frasa mubazir, dan konstruksi yang tidak biasa dipakai penutur Indonesia.
-- Jangan mengubah kalimat yang sudah bagus hanya demi variasi. Edit hanya bila ada masalah nyata.
+{style}
+- Kata yang jarang dipakai, harfiah, kaku, atau masih bahasa Inggris adalah MASALAH NYATA: wajib diganti,
+  meskipun maknanya benar.
+- Jangan mengubah kalimat yang sudah bagus hanya demi variasi.
 
 PERIKSA SETIAP KARTU:
 1. Grammar dan kewajaran phrase_en; perbaiki bila benar-benar salah atau terdengar tidak natural.
@@ -359,10 +368,10 @@ FIELD OUTPUT untuk setiap objek:
 - vocab: salin persis dari input.
 - part_of_speech
 - pronunciation_ipa
-- translation
 - phrase_en
 - phrase_id
 - bold_word
+- translation
 - needs_review: true hanya jika ada ketidakpastian yang nyata; selain itu false.
 - review_note: alasan singkat bila needs_review=true; selain itu string kosong.
 
@@ -386,19 +395,19 @@ def _prompt_examples(accent: str) -> tuple[str, str]:
     example_out = [
         {
             "vocab": "meticulous", "part_of_speech": "Adjective", "pronunciation_ipa": "/məˈtɪkjələs/",
-            "translation": "sangat teliti", "phrase_en": "She is meticulous about keeping her notes organized.",
+            "phrase_en": "She is meticulous about keeping her notes organized.",
             "phrase_id": "Dia [[sangat teliti]] dalam menjaga catatannya tetap rapi.",
-            "bold_word": "sangat teliti", "needs_review": False, "review_note": "",
+            "bold_word": "sangat teliti", "translation": "sangat teliti", "needs_review": False, "review_note": "",
         },
         {
             "vocab": "tone down", "part_of_speech": "Phrasal Verb", "pronunciation_ipa": tone,
-            "translation": "melunakkan", "phrase_en": "The editor asked him to tone down the criticism.",
+            "phrase_en": "The editor asked him to tone down the criticism.",
             "phrase_id": "Editor itu memintanya untuk [[melunakkan]] kritiknya.",
-            "bold_word": "melunakkan", "needs_review": False, "review_note": "",
+            "bold_word": "melunakkan", "translation": "melunakkan", "needs_review": False, "review_note": "",
         },
         {
-            "vocab": "blorptic", "part_of_speech": "", "pronunciation_ipa": "", "translation": "",
-            "phrase_en": "", "phrase_id": "", "bold_word": "", "needs_review": True,
+            "vocab": "blorptic", "part_of_speech": "", "pronunciation_ipa": "",
+            "phrase_en": "", "phrase_id": "", "bold_word": "", "translation": "", "needs_review": True,
             "review_note": "Kata tidak dikenali; periksa ejaan.",
         },
     ]
@@ -417,6 +426,7 @@ def build_prompt(batch: list[dict[str, str]], accent: str, feedback: dict[str, d
         _PROMPT.replace("{accent}", accent)
         .replace("{example_input}", example_in)
         .replace("{example_output}", example_out)
+        .replace("{style}", _STYLE_RULES)
         .replace("{batch}", json.dumps(payload, ensure_ascii=False))  # user text goes in last
     )
 
@@ -601,6 +611,18 @@ def _is_related(core: str, gloss: str) -> bool:
     return any(a == b or (min(len(a), len(b)) >= 3 and (a in b or b in a)) for a in stems_a for b in stems_b)
 
 
+def _keeps_english(vocab: str, indonesian: str) -> bool:
+    """True when the Indonesian side still carries the English word itself, bare or prefixed ('didisown')."""
+    english = {word for word in re.findall(r"[a-z]+", vocab.casefold()) if len(word) >= 4}
+    for word in _id_words(indonesian):
+        prefixes = ("di", "ter", "ber", "me", "nge", "ke", "se")
+        stems = [word] + [word[len(prefix):] for prefix in prefixes if word.startswith(prefix)]
+        for stem in stems:
+            if len(stem) >= 4 and english & {form.casefold() for form in _word_inflections(stem)}:
+                return True
+    return False
+
+
 # ─── Validation of Gemini's answer ───────────────────────────────────────────
 def _previous_answer(data: dict) -> dict[str, str]:
     """The fields of an earlier answer, shown back to Gemini in a repair pass."""
@@ -671,6 +693,17 @@ def _build_note(raw: dict, source: dict[str, str], accent: str) -> tuple[dict | 
         )
     elif not _is_related(core, translation):
         soft.append(f"Teks bertanda [[{core}]] tidak sama dengan translation “{translation}”. Samakan keduanya.")
+
+    if len(translation.split()) > 3:
+        soft.append(
+            f"translation “{translation}” terlalu panjang. Pakai 1–2 kata yang umum (maksimal 3) "
+            "dan sesuaikan kalimatnya."
+        )
+    if _keeps_english(source["vocab"], f"{translation} {core}"):
+        soft.append(
+            f"Arti masih memakai kata Inggris ([[{core}]]). Ganti dengan kata Indonesia; "
+            "pertahankan hanya bila itu kata serapan yang memang umum."
+        )
 
     item.update(
         part_of_speech=pos,
@@ -765,7 +798,7 @@ def _request_batch(
                 prompt,
                 config={
                     "response_mime_type": "application/json",
-                    "max_output_tokens": 8192,
+                    "max_output_tokens": MAX_OUTPUT_TOKENS,
                 },
             )
             parsed = _parse_json(getattr(response, "text", None))
@@ -793,12 +826,12 @@ def _review_prompt(batch: list[dict], accent: str) -> str:
             "vocab": str(note.get("vocab", "")),
             "part_of_speech": str(note.get("part_of_speech", "")),
             "pronunciation_ipa": str(note.get("pronunciation_ipa", "")),
-            "translation": str(note.get("translation", "")),
             "phrase_en": str(note.get("phrase_en") or note.get("phrase") or ""),
             "phrase_id": str(note.get("phrase_id", "")),
             "bold_word": str(note.get("bold_word", "")),
+            "translation": str(note.get("translation", "")),
         })
-    return _REVIEW_PROMPT.replace("{accent}", accent).replace(
+    return _REVIEW_PROMPT.replace("{accent}", accent).replace("{style}", _STYLE_RULES).replace(
         "{batch}", json.dumps(payload, ensure_ascii=False)
     )
 
@@ -812,7 +845,7 @@ def _request_review_batch(batch: list[dict], accent: str) -> tuple[list[dict], l
         try:
             response = _generate_content_with_key_rotation(
                 prompt,
-                config={"response_mime_type": "application/json", "max_output_tokens": 8192},
+                config={"response_mime_type": "application/json", "max_output_tokens": MAX_OUTPUT_TOKENS},
             )
             parsed = _parse_json(getattr(response, "text", None))
             return _validate_batch(parsed, review_sources, accent)
@@ -1335,6 +1368,7 @@ st.session_state.setdefault("export_name", "")
 st.session_state.setdefault("preview_notes", [])
 st.session_state.setdefault("generation_failures", [])
 st.session_state.setdefault("generation_save_error", "")
+st.session_state.setdefault("retry_words", {})  # vocab key -> why it is offered again
 
 
 # ─── Header and metrics ──────────────────────────────────────────────────────
@@ -1558,7 +1592,7 @@ with tab_generate:
         else:
             st.error(
                 f"{len(st.session_state.generation_failures)} kata yang diproses tidak lolos validasi "
-                "dan tetap New. Kata lain tidak berubah."
+                "dan statusnya tidak berubah. Kata lain juga tidak berubah."
             )
 
         if st.session_state.generation_save_error:
@@ -1615,6 +1649,15 @@ with tab_generate:
                     st.divider()
 
         if st.button("🔄 Generate lagi / coba kata yang gagal", use_container_width=True):
+            # Cards with warnings are exported and become Done on Download, so remember
+            # them here; otherwise only the outright failures (still New) would come back.
+            retry = {
+                _normal_key(note["vocab"]):
+                    "📝 Review gagal" if note.get("review_status") == "original_preserved" else "👀 Perlu dicek"
+                for note in st.session_state.preview_notes if note.get("warnings")
+            }
+            retry.update({_normal_key(item["vocab"]): "❌ Gagal" for item in st.session_state.generation_failures})
+            st.session_state.retry_words = retry
             st.session_state.csv_bytes = None
             st.session_state.preview_notes = []
             st.session_state.generation_failures = []
@@ -1622,9 +1665,10 @@ with tab_generate:
             st.rerun()
 
     else:
-        new_df = st.session_state.vocab_df[
-            st.session_state.vocab_df["status"] == "New"
-        ].copy()
+        retry_words = st.session_state.retry_words
+        all_df = st.session_state.vocab_df
+        is_retry = all_df["vocab"].map(_normal_key).isin(list(retry_words))
+        new_df = all_df[(all_df["status"] == "New") | is_retry].copy()
 
         if new_df.empty:
             st.warning(
@@ -1644,6 +1688,11 @@ with tab_generate:
             st.write("**Pilih kata yang mau dibuatkan kartu:**")
             selection_df = new_df[["vocab", "phrase"]].copy()
             selection_df.insert(0, "Export", True)
+            if retry_words:
+                notes_column = selection_df["vocab"].map(lambda word: retry_words.get(_normal_key(word), ""))
+                selection_df.insert(2, "Catatan", notes_column)
+                # Words that had trouble go to the top of the table.
+                selection_df = selection_df.sort_values("Catatan", key=lambda col: col == "", kind="stable")
             edited_selection = st.data_editor(
                 selection_df,
                 hide_index=True,
@@ -1651,6 +1700,7 @@ with tab_generate:
                 column_config={
                     "Export": st.column_config.CheckboxColumn("Export?", required=True),
                     "vocab": st.column_config.TextColumn("Word", required=True),
+                    "Catatan": st.column_config.TextColumn("Catatan", disabled=True),
                     "phrase": st.column_config.TextColumn("Phrase", disabled=True),
                 },
             )
@@ -1666,6 +1716,7 @@ with tab_generate:
                     success_notes = generated["success"]
                     failed_items = generated["failed"]
 
+                    st.session_state.retry_words = {}
                     st.session_state.preview_notes = success_notes
                     st.session_state.generation_failures = failed_items
                     st.session_state.csv_bytes = create_anki_tsv(success_notes) if success_notes else None
