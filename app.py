@@ -46,8 +46,9 @@ from google.oauth2.service_account import Credentials
 # ─── Configuration ──────────────────────────────────────────────────────────
 st.set_page_config(page_title="📚 Vocab App", layout="centered", page_icon="📚")
 
-COLUMNS = ["vocab", "phrase", "status"]
-BATCH_SIZE = 10
+COLUMNS = ["vocab", "phrase", "status", "note"]
+STATUSES = ["New", "Done", "Check"]
+BATCH_SIZE = 20
 MAX_RETRIES = 3        # attempts per Gemini request (network / rate-limit / unreadable JSON)
 REPAIR_ROUNDS = 2      # extra passes that re-ask Gemini only for cards that failed a structural check
 REVIEW_MAX_RETRIES = 2  # reviewer retries; original cards are kept if review still fails
@@ -90,6 +91,7 @@ try:
     SPREADSHEET_ID = st.secrets["SPREADSHEET_ID"]
     GCP_INFO = st.secrets["gcp_service_account"]
     MODEL_NAME = str(st.secrets.get("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+    REVIEW_MODEL_NAME = str(st.secrets.get("GEMINI_REVIEW_MODEL", "gemini-3.5-flash"))
 except Exception as exc:
     st.error(f"Konfigurasi Secrets tidak lengkap atau tidak bisa dibaca: {exc}. Periksa `.streamlit/secrets.toml`.")
     st.stop()
@@ -117,7 +119,7 @@ def _clean_vocab_df(df: pd.DataFrame) -> pd.DataFrame:
 
     clean["vocab"] = clean["vocab"].str.lower()
     clean["status"] = clean["status"].str.title()
-    clean.loc[~clean["status"].isin(["New", "Done"]), "status"] = "New"
+    clean.loc[~clean["status"].isin(STATUSES), "status"] = "New"
     clean = clean[clean["vocab"].str.len() > 0].copy()
     clean["_key"] = clean["vocab"].str.casefold()
     clean = clean.drop_duplicates("_key", keep="last").drop(columns="_key")
@@ -131,12 +133,21 @@ def load_vocab() -> pd.DataFrame:
         headers = [str(value).strip().lower() for value in sheet.row_values(1)]
 
         if not headers:
+            if sheet.col_count < len(COLUMNS):
+                sheet.resize(cols=len(COLUMNS))
             sheet.update([COLUMNS], "A1", value_input_option="RAW")
-        elif headers[:3] != COLUMNS:
+        elif headers[:3] != COLUMNS[:3] or headers[3:4] not in ([], [""], ["note"]):
             raise ValueError(
                 "Header worksheet 'vocabulary' harus dimulai dengan kolom: "
                 "vocab, phrase, status. Data di worksheet tidak diubah."
             )
+
+        if headers and headers[3:4] != ["note"]:
+            if sheet.col_count < 4:
+                sheet.resize(cols=4)
+            if any(sheet.col_values(4)):
+                raise ValueError("Kolom D berisi data lain; kosongkan dulu untuk kolom 'note'.")
+            sheet.update([["note"]], "D1", value_input_option="RAW")
 
         rows = sheet.get_all_records(default_blank="")
         if not rows:
@@ -150,17 +161,17 @@ def load_vocab() -> pd.DataFrame:
 
 
 def save_vocab(df: pd.DataFrame) -> pd.DataFrame:
-    """Save only A:C; preserve unrelated columns and clear obsolete rows safely."""
+    """Save only A:D; preserve unrelated columns and clear obsolete rows safely."""
     clean = _clean_vocab_df(df)
     sheet = get_sheet()
-    old_last_row = len(sheet.get("A:C"))
+    old_last_row = len(sheet.get("A:D"))
     values = [COLUMNS] + clean.astype(str).values.tolist()
     target_rows = max(old_last_row, len(values))
     # Grow the worksheet if the vocabulary outgrows the default row capacity.
     if target_rows > sheet.row_count:
         sheet.resize(rows=target_rows)
     # Empty strings clear obsolete cells in the same API request.
-    values.extend([["", "", ""] for _ in range(target_rows - len(values))])
+    values.extend([[""] * len(COLUMNS) for _ in range(target_rows - len(values))])
     try:
         sheet.update(values, "A1", value_input_option="RAW")
     finally:
@@ -204,7 +215,7 @@ def _current_gemini_key_index() -> int:
     return index % len(GEMINI_API_KEYS)
 
 
-def _generate_content_with_key_rotation(prompt: str, config: dict):
+def _generate_content_with_key_rotation(prompt: str, config: dict, model: str | None = None):
     """Try the current key first, then rotate through the remaining keys on quota/auth errors.
 
     A successful key becomes the first choice for the next request. Non-quota errors are
@@ -220,7 +231,7 @@ def _generate_content_with_key_rotation(prompt: str, config: dict):
         try:
             client = get_gemini_client(GEMINI_API_KEYS[key_index])
             response = client.models.generate_content(
-                model=MODEL_NAME,
+                model=model or MODEL_NAME,
                 contents=prompt,
                 config=config,
             )
@@ -262,7 +273,8 @@ Contoh arti yang ANEH → yang BENAR:
 - bittersweet: "haru biru" → "sedih tapi manis"
 - disowned: "didisown" → "tidak diakui keluarga"
 - drag someone down: "menjatuhkan orang lain" → "jadi beban"
-- leering: "penuh godaan bernafsu" → "genit"
+- leering: "penuh godaan bernafsu" → "mesum"
+- lecherous: "genit" → "mesum" (jangan memperhalus kata bermakna negatif)
 - spat a stream of abuse: "muntahkan deretan kata kasar" → "memaki-maki"
 - squeeze out (pengakuan): "memeras keluar" → "susah payah mengucapkan"
 - squirm: "liuk-liuk" → "gelisah"
@@ -306,10 +318,11 @@ FIELD (semua wajib ada)
   • Bungkus semua kata padanannya, bukan sebagian: "Mereka [[terus berjalan]] menerjang hujan."
     (salah: "Mereka [[terus]] berjalan ..." bila padanannya "terus berjalan").
   • Kata berimbuhan dibungkus utuh: [[berpengaruh]], bukan ber[[pengaruh]].
-  • Isi [[ ]] harus sama dengan translation, kecuali berubah karena imbuhan, bentuk pasif, atau jamak.
+  • Isi [[ ]] harus sama persis dengan translation (hanya boleh beda akhiran -nya/-mu/-ku/-lah/-kah).
+    Hanya padanan vocab, bukan kata di sekitarnya: "borgol [[kokoh]]".
     Jangan memasukkan tanda baca atau kata lain di luar padanan.
 - bold_word: isi [[ ]] tanpa kurung siku.
-- translation: arti singkat dari bagian yang ditandai di phrase_id (boleh bentuk dasarnya), 1–2 kata,
+- translation: arti singkat dari bagian yang ditandai di phrase_id (sama persis, tanpa akhiran -nya/-mu/-ku), 1–2 kata,
   maksimal 3, tanpa tanda kurung atau garis miring.
 - needs_review: true bila ejaan, identitas kata, atau maknanya tidak cukup pasti; selain itu false.
 - review_note: alasan singkat bila needs_review=true; selain itu string kosong.
@@ -355,7 +368,9 @@ PERIKSA SETIAP KARTU:
 7. phrase_id harus berupa kalimat Indonesia yang natural, bukan terjemahan literal. Boleh mengubah susunan kalimat.
 8. phrase_id wajib memiliki tepat satu pasang [[...]] yang menandai padanan vocab secara utuh di dalam kalimat Indonesia.
 9. bold_word harus sama persis dengan isi [[...]]. Penandaan tidak boleh memotong kata atau hanya menandai sebagian frasa.
-10. translation dan bagian yang ditandai harus memiliki makna yang sama, tetapi bentuknya boleh berubah karena imbuhan atau susunan kalimat.
+10. translation harus sama persis dengan isi [[ ]] (hanya boleh beda -nya/-mu/-ku/-lah/-kah). [[ ]] hanya padanan vocab: "borgol [[kokoh]]".
+11. Vocab tidak dikenali, salah eja, atau artinya dikarang: needs_review=true.
+12. Item dengan field "problem" WAJIB diperbaiki sesuai masalahnya.
 
 PENTING:
 - Pertahankan semua bagian yang sudah benar. Jangan menulis ulang kalimat Inggris atau Indonesia yang sebenarnya sudah natural.
@@ -571,44 +586,8 @@ def _extend_to_gloss(before: str, core: str, after: str, gloss: str) -> tuple[st
     return before, core, after, False
 
 
-_ID_STOP = {
-    "yang", "dan", "di", "ke", "dari", "dengan", "untuk", "pada", "itu", "ini", "para", "sebuah", "seorang",
-    "sang", "si", "atau", "akan", "telah", "sudah", "tidak", "dia", "saya", "aku", "kamu", "kami", "kita", "mereka",
-}
-_ID_PREFIXES = ("meng", "meny", "mem", "men", "me", "peng", "peny", "pem", "pen", "per", "ber", "ter", "di", "ke", "se", "pe")
-_ID_SUFFIXES = ("kan", "nya", "lah", "kah", "an", "i")
-
-
 def _id_words(text: str) -> list[str]:
     return re.findall(r"[^\W\d_]+", text.casefold())
-
-
-def _id_stem(word: str) -> str:
-    """Very rough Indonesian stem; only good enough to see that 'terasa' and 'dirasakan' are related."""
-    for prefix in _ID_PREFIXES:
-        if word.startswith(prefix) and len(word) - len(prefix) >= 3:
-            word = word[len(prefix):]
-            break
-    for suffix in _ID_SUFFIXES:
-        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
-            word = word[: -len(suffix)]
-            break
-    return word
-
-
-def _is_partial(core: str, gloss: str) -> bool:
-    """True when the highlight holds only some of the words of `translation` (e.g. 'terus' vs 'terus berjalan')."""
-    marked, wanted = set(_id_words(core)), set(_id_words(gloss))
-    return bool(marked) and marked < wanted
-
-
-def _is_related(core: str, gloss: str) -> bool:
-    """Lenient check that the highlighted words and the Meaning line talk about the same thing."""
-    stems_a = [_id_stem(w) for w in _id_words(core) if w not in _ID_STOP]
-    stems_b = [_id_stem(w) for w in _id_words(gloss) if w not in _ID_STOP]
-    if not stems_a or not stems_b:
-        return True
-    return any(a == b or (min(len(a), len(b)) >= 3 and (a in b or b in a)) for a in stems_a for b in stems_b)
 
 
 def _keeps_english(vocab: str, indonesian: str) -> bool:
@@ -686,13 +665,12 @@ def _build_note(raw: dict, source: dict[str, str], accent: str) -> tuple[dict | 
     if len(core.split()) > 6:
         return None, "Penanda terjemahan terlalu panjang.", True
 
-    if _is_partial(core, translation):
+    mismatch = not re.fullmatch(re.escape(translation) + r"(?:nya|mu|ku|lah|kah)?", core, flags=re.I)
+    if mismatch:
         soft.append(
-            f"Hanya sebagian padanan yang ditandai: [[{core}]] padahal translation = “{translation}”. "
-            "Tandai seluruh padanan di kalimat, atau samakan kalimat dan translation."
+            f"[[{core}]] tidak sama dengan translation “{translation}”. "
+            "Tandai hanya padanan vocab dan pakai kata yang sama di translation."
         )
-    elif not _is_related(core, translation):
-        soft.append(f"Teks bertanda [[{core}]] tidak sama dengan translation “{translation}”. Samakan keduanya.")
 
     if len(translation.split()) > 3:
         soft.append(
@@ -713,6 +691,7 @@ def _build_note(raw: dict, source: dict[str, str], accent: str) -> tuple[dict | 
         phrase_en=phrase_en,
         phrase_id=re.sub(r"\s+", " ", f"{before}[[{core}]]{after}").strip(),
         bold_word=core,
+        mismatch=mismatch,
         fixes=fixes,
         soft=soft,
     )
@@ -831,6 +810,9 @@ def _review_prompt(batch: list[dict], accent: str) -> str:
             "bold_word": str(note.get("bold_word", "")),
             "translation": str(note.get("translation", "")),
         })
+    for item, note in zip(payload, batch):
+        if note.get("soft"):
+            item["problem"] = " ".join(note["soft"])
     return _REVIEW_PROMPT.replace("{accent}", accent).replace("{style}", _STYLE_RULES).replace(
         "{batch}", json.dumps(payload, ensure_ascii=False)
     )
@@ -846,6 +828,7 @@ def _request_review_batch(batch: list[dict], accent: str) -> tuple[list[dict], l
             response = _generate_content_with_key_rotation(
                 prompt,
                 config={"response_mime_type": "application/json", "max_output_tokens": MAX_OUTPUT_TOKENS},
+                model=REVIEW_MODEL_NAME,
             )
             parsed = _parse_json(getattr(response, "text", None))
             return _validate_batch(parsed, review_sources, accent)
@@ -901,6 +884,8 @@ def review_cards(
                     issue = flagged_by_key.get(key, {}).get("reason", "Reviewer tidak mengembalikan kartu yang valid.")
                     fallback = dict(original)
                     fallback["review_status"] = "original_preserved"
+                    if flagged_by_key.get(key, {}).get("retry") is False:
+                        fallback["doubt"] = issue  # the reviewer doubts the word itself
                     fallback["review_warning"] = f"AI review tidak berhasil: {issue}. Kartu hasil generate tetap dipakai."
                     fallback["warnings"] = list(dict.fromkeys(
                         list(fallback.get("warnings", [])) + [fallback["review_warning"]]
@@ -918,6 +903,7 @@ def review_cards(
                 final_note["phrase"] = revised.get("phrase_en") or revised.get("phrase") or original.get("phrase", "")
                 changes = _review_changes(original, final_note)
                 final_note["review_status"] = "reviewed"
+                final_note["mismatch"] = revised.get("mismatch", False)
                 final_note["review_changes"] = changes
                 final_note["review_warning"] = ""
                 final_note["fixes"] = list(dict.fromkeys(
@@ -1011,7 +997,7 @@ def generate_cards(
                 key = _normal_key(item["vocab"])
                 if key in accepted:
                     continue  # an earlier version of this card (with only a soft problem) is still usable
-                failures[key] = {"vocab": item["vocab"], "phrase": item["phrase"], "reason": item["reason"]}
+                failures[key] = {"vocab": item["vocab"], "phrase": item["phrase"], "reason": item["reason"], "check": True}
                 if item["retry"] and not last_round:
                     feedback[key] = {"problem": item["reason"]}
                     if item.get("previous"):
@@ -1034,11 +1020,41 @@ def generate_cards(
     # Stage 2: an independent language reviewer improves awkward English/Indonesian only when needed.
     # review_cards() always returns the same number and order of generated cards, even on API failure.
     generated_notes = [accepted[key] for key in sorted(accepted, key=order.__getitem__)]
-    reviewed_notes = review_cards(generated_notes, ipa_accent, batch_size=batch_size)
-    return {
-        "success": reviewed_notes,
-        "failed": [failures[key] for key in sorted(failures, key=order.__getitem__) if key not in accepted],
-    }
+    reviewed = review_cards(generated_notes, ipa_accent, batch_size=batch_size)
+
+    # One more repair pass, telling the reviewer exactly what is still wrong.
+    bad = [n for n in reviewed if n.get("soft") and not n.get("doubt")]
+    if bad:
+        fixed = {_normal_key(n["vocab"]): n for n in review_cards(bad, ipa_accent, batch_size=batch_size)}
+        reviewed = [fixed.get(_normal_key(n["vocab"]), n) for n in reviewed]
+
+    failed = [failures[key] for key in sorted(failures, key=order.__getitem__) if key not in accepted]
+    success = []
+    for note in reviewed:
+        if note.get("doubt") or note.get("mismatch"):
+            reason = note.get("doubt") or " ".join(note.get("soft") or [])
+            failed.append({"vocab": note["vocab"], "phrase": note["phrase"], "reason": reason, "check": True})
+        else:
+            success.append(note)
+    return {"success": success, "failed": failed}
+
+
+def mark_check(items: list[dict]) -> None:
+    """Flag words that need a human look. Saved at once, without waiting for Download."""
+    st.session_state.check_save_error = ""
+    reasons = {_normal_key(i["vocab"]): i["reason"] for i in items if i.get("check")}
+    if not reasons:
+        return
+    try:
+        load_vocab.clear()
+        updated = load_vocab().copy()
+        for index, word in updated["vocab"].items():
+            if _normal_key(word) in reasons:
+                updated.at[index, "status"] = "Check"
+                updated.at[index, "note"] = reasons[_normal_key(word)]
+        st.session_state.vocab_df = save_vocab(updated)
+    except Exception as exc:
+        st.session_state.check_save_error = str(exc) or type(exc).__name__
 
 
 def apply_generation(df: pd.DataFrame, notes: list[dict]) -> pd.DataFrame:
@@ -1054,6 +1070,7 @@ def apply_generation(df: pd.DataFrame, notes: list[dict]) -> pd.DataFrame:
             # Keep a corrected natural example in Sheets so it survives refresh/reset/regeneration.
             updated.at[index, "phrase"] = reviewed_phrase
         updated.at[index, "status"] = "Done"
+        updated.at[index, "note"] = ""
     return updated
 
 
@@ -1393,10 +1410,11 @@ total = len(df)
 new_count = int((df["status"] == "New").sum())
 done_count = int((df["status"] == "Done").sum())
 
-metric1, metric2, metric3 = st.columns(3)
+metric1, metric2, metric3, metric4 = st.columns(4)
 metric1.metric("Total", total)
 metric2.metric("New ✨", new_count)
 metric3.metric("Done ✅", done_count)
+metric4.metric("Check 🚩", int((df["status"] == "Check").sum()))
 
 tab_add, tab_vocab, tab_generate = st.tabs(
     ["➕ Add", "📖 Vocabulary", "📇 Generate"]
@@ -1490,8 +1508,8 @@ with tab_vocab:
     st.subheader(f"Vocabulary ({total} words)")
     search = st.text_input("🔎 Search", "", key="vocab_search").strip()
     status_filter = st.radio(
-        "Tampilkan", ["New", "Done", "All"], horizontal=True,
-        index=2, key="vocab_filter"
+        "Tampilkan", ["New", "Done", "Check", "All"], horizontal=True,
+        index=3, key="vocab_filter"
     )
 
     show_df = st.session_state.vocab_df.copy()
@@ -1512,7 +1530,7 @@ with tab_vocab:
             "delete": st.column_config.CheckboxColumn("🗑️", width="small"),
             "vocab": st.column_config.TextColumn("Word", required=True),
             "status": st.column_config.SelectboxColumn(
-                "Status", options=["New", "Done"], required=True
+                "Status", options=STATUSES, required=True
             ),
         },
     )
@@ -1526,9 +1544,14 @@ with tab_vocab:
         updated = st.session_state.vocab_df.copy()
         edited_indices = edited_df.index
         valid_indices = edited_indices.intersection(updated.index)
-        updated.loc[valid_indices, ["vocab", "phrase", "status"]] = (
-            edited_df.loc[valid_indices, ["vocab", "phrase", "status"]].fillna("").values
+        updated.loc[valid_indices, COLUMNS] = (
+            edited_df.loc[valid_indices, COLUMNS].fillna("").values
         )
+        # An edited word or sentence gets another chance.
+        old = st.session_state.vocab_df.loc[valid_indices, ["vocab", "phrase"]]
+        changed = (old != updated.loc[valid_indices, ["vocab", "phrase"]]).any(axis=1)
+        edited = changed[changed].index
+        updated.loc[edited[updated.loc[edited, "status"] == "Check"], "status"] = "New"
         to_delete = edited_df.index[edited_df["delete"]].intersection(updated.index)
         updated = updated.drop(index=to_delete).reset_index(drop=True)
 
@@ -1551,6 +1574,7 @@ with tab_vocab:
     if reset_col.button("🔄 Reset All to New", use_container_width=True):
         updated = st.session_state.vocab_df.copy()
         updated["status"] = "New"
+        updated["note"] = ""
         try:
             st.session_state.vocab_df = save_vocab(updated)
             st.toast("Semua status dikembalikan ke New.")
@@ -1601,6 +1625,9 @@ with tab_generate:
                 "Tekan Download sekali lagi untuk mencoba menyimpan status. "
                 f"Detail: {st.session_state.generation_save_error}"
             )
+
+        if st.session_state.get("check_save_error"):
+            st.error(f"Status Check gagal disimpan: {st.session_state.check_save_error}")
 
         auto_fixed = [note for note in st.session_state.preview_notes if note.get("fixes")]
         if auto_fixed:
@@ -1656,7 +1683,7 @@ with tab_generate:
                     "📝 Review gagal" if note.get("review_status") == "original_preserved" else "👀 Perlu dicek"
                 for note in st.session_state.preview_notes if note.get("warnings")
             }
-            retry.update({_normal_key(item["vocab"]): "❌ Gagal" for item in st.session_state.generation_failures})
+            retry.update({_normal_key(item["vocab"]): "❌ Gagal" for item in st.session_state.generation_failures if not item.get("check")})
             st.session_state.retry_words = retry
             st.session_state.csv_bytes = None
             st.session_state.preview_notes = []
@@ -1724,6 +1751,7 @@ with tab_generate:
                     st.session_state.export_name = f"vocab_anki_{datetime.now().strftime('%Y%m%d_%H%M')}.txt"
                     # Words are NOT marked Done here; see mark_exported_done().
                     st.session_state.generation_save_error = ""
+                    mark_check(failed_items)
                     st.rerun()
             else:
                 st.warning("Pilih minimal satu kata.")
