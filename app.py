@@ -1,7 +1,7 @@
 """\
 📚 Vocab App — Anki TSV Generator (Google Sheets edition)
 
-Tabs: Add | Vocabulary | Generate
+Tabs: Add | Vocabulary | Generate | EPUB (cards from EPUB Enhancer, without Gemini)
 Front: English example sentence with the target vocabulary highlighted in orange.
 Back: dashed divider, POS, IPA, short meaning, and Indonesian translation (English sentence is not repeated).
 Output: UTF-8 tab-separated .txt file for Anki Basic note type.
@@ -23,21 +23,29 @@ Required Streamlit secrets:
 Optional secrets:
   GEMINI_API_KEY = "..."  # legacy single-key fallback; may be used together with GEMINI_API_KEYS
   GEMINI_MODEL = "gemini-3.5-flash-lite"
+  [supabase]               # lets the EPUB tab list books saved by EPUB Enhancer
+  url = "..."
+  key = "sb_secret_..."
 """
 
 from __future__ import annotations
 
+import hashlib
 import html
+import io
 import json
 import logging
 import re
 import time
 import unicodedata
+import zipfile
 from datetime import datetime
 from typing import Any
+from xml.etree import ElementTree
 
 import gspread
 import pandas as pd
+import requests
 import streamlit as st
 from google import genai
 from google.oauth2.service_account import Credentials
@@ -1363,15 +1371,313 @@ def build_back(note: dict) -> str:
     return "\n".join(parts)
 
 
-def create_anki_tsv(notes: list[dict]) -> bytes:
+def create_anki_tsv(notes: list[dict], make_front=build_front, make_back=build_back) -> bytes:
     lines = ["#separator:tab", "#html:true", "#columns:Front\tBack"]
     for note in notes:
-        front = build_front(note).replace("\r", " ").replace("\n", " ").replace("\t", " ")
-        back = build_back(note).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        front = make_front(note).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        back = make_back(note).replace("\r", " ").replace("\n", " ").replace("\t", " ")
         if front.startswith("#"):
             front = "&#35;" + front[1:]  # a line starting with # is a comment to Anki's importer: the card would vanish
         lines.append(f"{front}\t{back}")
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+# ─── Import from EPUB Enhancer (no Gemini: its own explanations are reused) ──
+EPUB_NOTE = "EPUB"  # written in the note column of imported rows
+_XHTML = "{http://www.w3.org/1999/xhtml}"
+
+
+def _has_supabase() -> bool:
+    try:
+        return bool(st.secrets["supabase"]["url"] and st.secrets["supabase"]["key"])
+    except Exception:
+        return False
+
+
+def _supabase_rows(params: dict) -> list[dict]:
+    """Read every matching row of the EPUB Enhancer table, page by page. Read only."""
+    base = str(st.secrets["supabase"]["url"]).strip().rstrip("/").removesuffix("/rest/v1")
+    key = str(st.secrets["supabase"]["key"]).strip()
+    headers = {"apikey": key}
+    if key.startswith("eyJ"):  # an old service_role key also needs this header
+        headers["Authorization"] = f"Bearer {key}"
+    wanted = params.get("limit")
+    rows: list[dict] = []
+    while True:
+        response = requests.get(
+            f"{base}/rest/v1/epub_checkpoints",
+            params={**params, "limit": wanted or 500, "offset": len(rows)},
+            headers=headers, timeout=30,
+        )
+        if not response.ok:
+            raise RuntimeError(f"Supabase error {response.status_code}: {response.text[:200]}")
+        page = response.json()
+        rows += page
+        if wanted or not page:
+            return rows
+
+
+def _epub_word(vocab: Any, text: Any, phrase: Any, arti: Any, konteks: Any, catatan: Any) -> dict[str, str]:
+    clean = [" ".join(str(value or "").split()) for value in (vocab, text, phrase, arti, konteks, catatan)]
+    word = dict(zip(("vocab", "text", "phrase", "arti", "konteks", "catatan"), clean))
+    word["vocab"] = word["vocab"] or word["text"]
+    return word
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def list_epub_books() -> list[tuple[str, str]]:
+    """(book_sha256, label) for every book in the database, newest first."""
+    rows = _supabase_rows({"select": "book_sha256,updated_at,title:settings->>title", "order": "run_id,batch_key"})
+
+    books: dict[str, dict] = {}
+    for row in rows:
+        book = books.setdefault(row["book_sha256"], {"title": "", "updated": "", "batches": 0})
+        book["title"] = book["title"] or row.get("title") or ""
+        book["updated"] = max(book["updated"], str(row.get("updated_at", "")))
+        book["batches"] += 1
+
+    labels = []
+    for sha, book in sorted(books.items(), key=lambda item: item[1]["updated"], reverse=True):
+        name = book["title"]
+        if not name:  # no title stored: show a few of its words instead
+            sample = _supabase_rows({"book_sha256": f"eq.{sha}", "select": "result", "order": "batch_key", "limit": 2})
+            words = [w.get("base", "") for row in sample for w in row["result"].get("words", [])]
+            name = "Buku dengan kata: " + ", ".join(words[:4])
+        labels.append((sha, f"{name} · {book['updated'][:10]} · {book['batches']} batch"))
+    return labels
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def load_epub_book(book_sha256: str) -> list[dict[str, str]]:
+    """All vocabulary saved for one book; the newest run comes first."""
+    rows = _supabase_rows({
+        "book_sha256": f"eq.{book_sha256}", "select": "result",
+        "order": "updated_at.desc,run_id,batch_key",
+    })
+    return [
+        _epub_word(w.get("base"), w.get("text"), w.get("contoh"), w.get("arti"), w.get("konteks"), w.get("catatan"))
+        for row in rows for w in row["result"].get("words", [])
+    ]
+
+
+def read_glossary(data: bytes) -> list[dict[str, str]]:
+    """Vocabulary from the glossary pages of an enhanced EPUB; [] for any other EPUB."""
+    words = []
+    with zipfile.ZipFile(io.BytesIO(data)) as book:
+        pages = [n for n in book.namelist() if re.fullmatch(r"eg_glossary_\d+\.xhtml", n.rsplit("/", 1)[-1])]
+        for name in sorted(pages, key=lambda n: int(re.findall(r"\d+", n.rsplit("/", 1)[-1])[0])):
+            for box in ElementTree.fromstring(book.read(name)).iter(f"{_XHTML}div"):
+                paragraphs = box.findall(f"{_XHTML}p")
+                heading = paragraphs[0].find(f"{_XHTML}strong") if paragraphs else None
+                if heading is None:
+                    continue  # a difficult-sentence entry
+                fields = {}
+                for paragraph in paragraphs[1:]:
+                    label = paragraph.find(f"{_XHTML}em")
+                    if label is not None and label.text:
+                        fields[label.text.strip().rstrip(":")] = label.tail or ""
+                words.append(_epub_word(
+                    heading.text, "", fields.get("Contoh"), fields.get("Arti"),
+                    fields.get("Dalam konteks ini"), fields.get("Catatan"),
+                ))
+    return words
+
+
+# ─── Duplicate check ─────────────────────────────────────────────────────────
+def _dup_key(value: Any) -> str:
+    """'A  Stupor' and 'stupor' are the same entry."""
+    return re.sub(r"^(?:a|an|the|to) (?=\S)", "", _normal_key(value).replace("’", "'"))
+
+
+def _dup_forms(value: Any) -> set[str]:
+    """Grammatical forms only (-s, -ed, -ing, irregular), so 'hard' never hides 'hardly'."""
+    words = _dup_key(value).split()
+    if not words:
+        return set()
+    forms = {" ".join(words)}
+    for index in {0, len(words) - 1}:
+        word = words[index]
+        variants = {word + "es"} if re.search(r"(s|x|z|ch|sh|o)$", word) else {word + "s"}
+        cvc = re.search(r"[^aeiou][aeiou][^aeiouwxy]$", word)
+        if cvc:  # stop -> stopped
+            variants |= {word + word[-1] + "ed", word + word[-1] + "ing"}
+        if word.endswith("e"):  # care -> cared, caring
+            variants |= {word + "d", word[:-1] + "ing"}
+        elif not cvc or len(re.findall(r"[aeiouy]+", word)) > 1:  # "car" must not give "cared"
+            variants |= {word + "ed", word + "ing"}
+        if re.search(r"[^aeiou]y$", word):
+            variants |= {word[:-1] + "ies", word[:-1] + "ied"}
+        variants |= _IRREGULAR_LOOKUP.get(word, set())
+        forms |= {" ".join(words[:index] + [v] + words[index + 1:]) for v in variants}
+    return forms
+
+
+def split_epub_words(words: list[dict], existing: list[str]) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """Split into (not in the sheet, [(word, the sheet entry it duplicates)]). Repeats inside the book are dropped."""
+    exact: dict[str, str] = {}
+    by_form: dict[str, str] = {}
+
+    def remember(vocab: str) -> None:
+        exact.setdefault(_dup_key(vocab), vocab)
+        for form in _dup_forms(vocab):
+            by_form.setdefault(form, vocab)
+
+    for vocab in existing:
+        remember(str(vocab))
+    in_sheet = set(exact.values())
+    new, skipped = [], []
+    seen: set[str] = set()  # the database repeats a word once per batch that had it
+    for word in words:
+        if not word["vocab"] or _dup_key(word["vocab"]) in seen:
+            continue
+        seen.add(_dup_key(word["vocab"]))
+        match = next((by_form[k] for k in map(_dup_key, (word["vocab"], word["text"])) if k in by_form), None)
+        if match is None:
+            match = next((exact[f] for f in _dup_forms(word["vocab"]) if f in exact), None)
+        if match is None:
+            new.append(word)
+            remember(word["vocab"])
+        elif match in in_sheet:
+            skipped.append((word, match))
+    return new, skipped
+
+
+# ─── Cards and saving ────────────────────────────────────────────────────────
+def build_epub_front(word: dict) -> str:
+    vocab, phrase = word["vocab"], word["phrase"]
+    front = f'<div style="margin:0 0 0.8em 0;line-height:1.5;"><b>{_esc(vocab)}</b></div>'
+    if phrase:
+        match = _find_vocab_match(phrase, vocab) or _find_vocab_match(phrase, word["text"])
+        sentence = _highlight_html(phrase, match.start(), match.end()) if match else _esc(phrase)
+        front += f'<div style="line-height:1.65;">{sentence}</div>'
+    return front
+
+
+def build_epub_back(word: dict) -> str:
+    parts = ['<hr style="border:0;border-top:1px dashed #999;margin:0.35em 0 1.25em 0;">']
+    for label, field in (("Arti", "arti"), ("Dalam konteks ini", "konteks"), ("Catatan", "catatan")):
+        if word[field]:
+            parts.append(
+                '<div style="margin:0 0 1.15em 0;line-height:1.5;">'
+                f"<b>{label}:</b> {_esc(word[field])}</div>"
+            )
+    return "\n".join(parts)
+
+
+def prepare_epub_export(export_id: tuple, words: list[dict], include_imported: bool) -> dict:
+    """Compare the book with the latest sheet and build the Anki file. Nothing is written yet."""
+    load_vocab.clear()
+    sheet = load_vocab()
+    st.session_state.vocab_df = sheet.copy()
+    new, skipped = split_epub_words(words, sheet["vocab"].tolist())
+    imported = set(sheet.loc[sheet["note"] == EPUB_NOTE, "vocab"])
+    again = [word for word, match in skipped if match in imported] if include_imported else []
+    cards = sorted(new + again, key=lambda word: word["vocab"].casefold())
+    return {
+        "id": export_id, "new": new, "skipped": skipped, "cards": cards, "saved": None, "error": "",
+        "tsv": create_anki_tsv(cards, build_epub_front, build_epub_back),
+        "name": f"epub_anki_{datetime.now().strftime('%Y%m%d_%H%M')}.txt",
+    }
+
+
+def save_epub_words() -> None:
+    """Runs when Download is pressed, so words are never marked Done without a card file."""
+    export = st.session_state.epub_export
+    try:
+        load_vocab.clear()
+        sheet = load_vocab()
+        fresh, _ = split_epub_words(export["new"], sheet["vocab"].tolist())
+        if fresh:
+            rows = [
+                {"vocab": w["vocab"], "phrase": w["phrase"], "status": "Done", "note": EPUB_NOTE}
+                for w in fresh
+            ]
+            st.session_state.vocab_df = save_vocab(pd.concat([sheet, pd.DataFrame(rows)], ignore_index=True))
+        export["saved"] = (export["saved"] or 0) + len(fresh)
+        export["error"] = ""
+    except Exception as exc:
+        export["error"] = str(exc) or type(exc).__name__
+
+
+def render_epub_tab() -> None:
+    st.subheader("Kartu dari EPUB Enhancer")
+    upload = st.file_uploader(
+        "Upload EPUB (hasil enhanced, atau EPUB asli yang pernah diproses)", type="epub", key="epub_file"
+    )
+    words: list[dict] = []
+    source_id = ""
+    try:
+        if upload:
+            data = upload.getvalue()
+            source_id = hashlib.sha256(data).hexdigest()
+            words = read_glossary(data)
+            if not words and _has_supabase():
+                words = load_epub_book(source_id)
+            if not words:
+                st.warning("Kosakata untuk EPUB ini tidak ditemukan, baik di glosarium maupun di database.")
+        elif _has_supabase():
+            books = dict(list_epub_books())
+            if not books:
+                st.info("Belum ada buku di database.")
+                return
+            chosen = st.selectbox(
+                "Atau pilih buku dari database", list(books), index=None,
+                format_func=books.get, placeholder="Pilih buku...", key="epub_book",
+            )
+            if chosen:
+                source_id = chosen
+                words = load_epub_book(chosen)
+                if not words:
+                    st.warning("Belum ada kosakata tersimpan untuk buku ini.")
+        else:
+            st.info("Untuk memilih buku dari database, tambahkan [supabase] url dan key ke Secrets aplikasi ini.")
+    except Exception as exc:
+        st.error(f"Gagal membaca kosakata EPUB: {exc}")
+        return
+    if not words:
+        return
+
+    include_imported = st.checkbox(
+        "Sertakan lagi kata yang sudah pernah diimpor dari EPUB",
+        help="Pakai ini kalau file kartu sebelumnya hilang. Tidak menambah baris baru di Sheets.",
+    )
+    export_id = (source_id, include_imported)
+    export = st.session_state.get("epub_export")
+    if not export or export["id"] != export_id:
+        export = st.session_state.epub_export = prepare_epub_export(export_id, words, include_imported)
+
+    left, right = st.columns(2)
+    left.metric("Kata baru", len(export["new"]))
+    right.metric("Sudah ada (dilewati)", len(export["skipped"]))
+
+    if export["error"]:
+        st.error(f"Kata belum tersimpan ke Sheets. Tekan Download sekali lagi. Detail: {export['error']}")
+    elif export["saved"] is not None:
+        st.success(f"✅ {export['saved']} kata ditambahkan ke Sheets.")
+
+    if export["cards"]:
+        st.download_button(
+            f"📥 Download {len(export['cards'])} kartu Anki",
+            data=export["tsv"], file_name=export["name"], mime="text/plain",
+            on_click=save_epub_words, type="primary", use_container_width=True,
+        )
+        st.caption("Kata baru masuk ke Sheets (status Done) saat tombol Download ditekan.")
+        with st.expander("👁️ Preview kartu (3 pertama)"):
+            for word in export["cards"][:3]:
+                st.markdown(f"**Front:** {build_epub_front(word)}", unsafe_allow_html=True)
+                st.markdown(f"**Back:** {build_epub_back(word)}", unsafe_allow_html=True)
+                st.divider()
+    else:
+        st.info("Tidak ada kata baru untuk dibuatkan kartu.")
+
+    if export["skipped"]:
+        with st.expander(f"Kata yang dilewati ({len(export['skipped'])})"):
+            st.dataframe(
+                pd.DataFrame(
+                    [{"Di EPUB": word["vocab"], "Sudah ada di Sheets": match} for word, match in export["skipped"]]
+                ),
+                hide_index=True, use_container_width=True,
+            )
 
 
 # ─── Session state ───────────────────────────────────────────────────────────
@@ -1398,6 +1704,9 @@ with refresh_col:
         try:
             load_vocab.clear()  # Bypass the 5-minute read cache.
             st.session_state.vocab_df = load_vocab().copy()
+            st.session_state.pop("epub_export", None)
+            list_epub_books.clear()
+            load_epub_book.clear()
             st.toast("Data berhasil dimuat ulang dari Google Sheets.")
             st.rerun()
         except Exception as exc:
@@ -1416,9 +1725,13 @@ metric2.metric("New ✨", new_count)
 metric3.metric("Done ✅", done_count)
 metric4.metric("Check 🚩", int((df["status"] == "Check").sum()))
 
-tab_add, tab_vocab, tab_generate = st.tabs(
-    ["➕ Add", "📖 Vocabulary", "📇 Generate"]
+tab_add, tab_vocab, tab_generate, tab_epub = st.tabs(
+    ["➕ Add", "📖 Vocabulary", "📇 Generate", "📕 EPUB"]
 )
+
+
+with tab_epub:
+    render_epub_tab()
 
 
 # ═════════════════════════════════════════════════════════════════════════════
