@@ -21,6 +21,7 @@ Required Streamlit secrets:
   ... service-account JSON fields ...
 
 Optional secrets:
+  APP_PASSWORD = "..."  # locks the app; keep it above every [section]
   GEMINI_API_KEY = "..."  # legacy single-key fallback; may be used together with GEMINI_API_KEYS
   GEMINI_MODEL = "gemini-3.5-flash-lite"
   [supabase]               # lets the EPUB tab list books saved by EPUB Enhancer
@@ -31,6 +32,7 @@ Optional secrets:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import html
 import io
 import json
@@ -53,6 +55,34 @@ from google.oauth2.service_account import Credentials
 
 # ─── Configuration ──────────────────────────────────────────────────────────
 st.set_page_config(page_title="📚 Vocab App", layout="centered", page_icon="📚")
+
+
+def app_password() -> str:
+    try:
+        return str(st.secrets.get("APP_PASSWORD", ""))
+    except Exception:  # no secrets file
+        return ""
+
+
+def require_password() -> None:
+    """Stop here, before any data is loaded, until the password is typed."""
+    password = app_password()
+    if not password or st.session_state.get("unlocked"):
+        return
+    st.title("📚 Vocab App")
+    with st.form("login"):
+        typed = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Open", type="primary")
+    if submitted:
+        if hmac.compare_digest(typed.encode(), password.encode()):
+            st.session_state.unlocked = True
+            st.rerun()
+        time.sleep(2)  # slows down guessing
+        st.error("Wrong password.")
+    st.stop()
+
+
+require_password()
 
 COLUMNS = ["vocab", "phrase", "status", "note"]
 STATUSES = ["New", "Done", "Check"]
@@ -186,6 +216,43 @@ def save_vocab(df: pd.DataFrame) -> pd.DataFrame:
         # Avoid stale cached data if a write fails or partially reaches Google.
         load_vocab.clear()
     return clean
+
+
+def latest_vocab() -> pd.DataFrame:
+    """The sheet as it is right now, so that saving never drops words added somewhere else."""
+    load_vocab.clear()
+    return load_vocab().copy()
+
+
+def merge_edits(latest: pd.DataFrame, shown: pd.DataFrame, edited: pd.DataFrame) -> pd.DataFrame:
+    """Apply only what was changed in the table (cells and deletions) to the latest sheet.
+
+    `shown` is the list the table was built from and `edited` is the table after editing (same index).
+    """
+    result = latest.copy()
+    for index, row in edited.iterrows():
+        if index not in shown.index:
+            continue
+        before = {c: str(shown.at[index, c]) for c in COLUMNS}
+        after = {c: "" if pd.isna(row[c]) else str(row[c]) for c in COLUMNS}
+        changed = [c for c in COLUMNS if after[c] != before[c]]
+        if not changed and not row["delete"]:
+            continue
+        found = result.index[result["vocab"].map(_normal_key) == _normal_key(before["vocab"])]
+        if row["delete"]:
+            result = result.drop(index=found)
+            continue
+        if len(found):
+            target = found[0]
+            for column in changed:
+                result.at[target, column] = after[column]
+        else:  # removed somewhere else in the meantime: keep what was just edited here
+            target = result.index.max() + 1 if len(result) else 0
+            result.loc[target, COLUMNS] = [after[c] for c in COLUMNS]
+        # An edited word or sentence gets another chance.
+        if {"vocab", "phrase"} & set(changed) and result.at[target, "status"] == "Check":
+            result.at[target, "status"] = "New"
+    return result.reset_index(drop=True)
 
 
 # ─── Gemini ──────────────────────────────────────────────────────────────────
@@ -1721,6 +1788,8 @@ with refresh_col:
             st.error(f"Gagal memuat ulang Google Sheets: {exc}")
 
 st.caption("Perubahan yang dibuat langsung di Google Sheets akan muncul setelah menekan **Refresh Sheets**.")
+if not app_password():
+    st.warning("No APP_PASSWORD in Secrets: anyone with the link can use this app.")
 
 df = st.session_state.vocab_df
 total = len(df)
@@ -1757,20 +1826,21 @@ with tab_add:
     if st.button("💾 Save", type="primary", use_container_width=True):
         word = word_input.strip().lower()
         phrase = phrase_input.strip()
-        existing = {_normal_key(value) for value in st.session_state.vocab_df["vocab"]}
         if not word:
             st.error("Masukkan vocabulary terlebih dahulu.")
-        elif _normal_key(word) in existing:
-            st.warning(f"'{word}' sudah ada.")
         else:
-            updated = pd.concat(
-                [st.session_state.vocab_df, pd.DataFrame([{"vocab": word, "phrase": phrase, "status": "New"}])],
-                ignore_index=True,
-            )
             try:
-                st.session_state.vocab_df = save_vocab(updated)
-                st.success(f"'{word}' berhasil disimpan.")
-                st.rerun()
+                sheet = latest_vocab()
+                if _normal_key(word) in {_normal_key(value) for value in sheet["vocab"]}:
+                    st.warning(f"'{word}' sudah ada.")
+                else:
+                    updated = pd.concat(
+                        [sheet, pd.DataFrame([{"vocab": word, "phrase": phrase, "status": "New"}])],
+                        ignore_index=True,
+                    )
+                    st.session_state.vocab_df = save_vocab(updated)
+                    st.success(f"'{word}' berhasil disimpan.")
+                    st.rerun()
             except Exception as exc:
                 st.error(f"Gagal menyimpan ke Google Sheets: {exc}")
 
@@ -1786,8 +1856,8 @@ with tab_add:
     )
 
     if st.button("➕ Add All", use_container_width=True):
-        existing = {_normal_key(value) for value in st.session_state.vocab_df["vocab"]}
-        seen = set(existing)
+        sheet = latest_vocab()
+        seen = {_normal_key(value) for value in sheet["vocab"]}
         new_rows: list[dict[str, str]] = []
         skipped = 0
         for line in bulk_text.splitlines():
@@ -1804,9 +1874,7 @@ with tab_add:
             new_rows.append({"vocab": word, "phrase": phrase, "status": "New"})
 
         if new_rows:
-            updated = pd.concat(
-                [st.session_state.vocab_df, pd.DataFrame(new_rows)], ignore_index=True
-            )
+            updated = pd.concat([sheet, pd.DataFrame(new_rows)], ignore_index=True)
             try:
                 st.session_state.vocab_df = save_vocab(updated)
                 message = f"Berhasil menambahkan {len(new_rows)} kata."
@@ -1862,19 +1930,7 @@ with tab_vocab:
 
     save_col, reset_col = st.columns(2)
     if save_col.button("💾 Save Changes", type="primary", use_container_width=True):
-        updated = st.session_state.vocab_df.copy()
-        edited_indices = edited_df.index
-        valid_indices = edited_indices.intersection(updated.index)
-        updated.loc[valid_indices, COLUMNS] = (
-            edited_df.loc[valid_indices, COLUMNS].fillna("").values
-        )
-        # An edited word or sentence gets another chance.
-        old = st.session_state.vocab_df.loc[valid_indices, ["vocab", "phrase"]]
-        changed = (old != updated.loc[valid_indices, ["vocab", "phrase"]]).any(axis=1)
-        edited = changed[changed].index
-        updated.loc[edited[updated.loc[edited, "status"] == "Check"], "status"] = "New"
-        to_delete = edited_df.index[edited_df["delete"]].intersection(updated.index)
-        updated = updated.drop(index=to_delete).reset_index(drop=True)
+        updated = merge_edits(latest_vocab(), st.session_state.vocab_df, edited_df)
 
         normalized_words = updated["vocab"].fillna("").astype(str).str.strip().str.casefold()
         empty_words = int((normalized_words == "").sum())
@@ -1893,15 +1949,25 @@ with tab_vocab:
 
 
     if reset_col.button("🔄 Reset All to New", use_container_width=True):
-        updated = st.session_state.vocab_df.copy()
-        updated["status"] = "New"
-        updated["note"] = ""
-        try:
-            st.session_state.vocab_df = save_vocab(updated)
-            st.toast("Semua status dikembalikan ke New.")
+        st.session_state.confirm_reset = True
+
+    if st.session_state.get("confirm_reset"):
+        st.warning(f"Yakin? Status SEMUA kata ({total}) akan menjadi New, dan catatan Check dihapus.")
+        yes_col, no_col = st.columns(2)
+        if no_col.button("Batal", use_container_width=True):
+            st.session_state.confirm_reset = False
             st.rerun()
-        except Exception as exc:
-            st.error(f"Gagal mereset status: {exc}")
+        if yes_col.button("✅ Ya, reset semua", use_container_width=True):
+            st.session_state.confirm_reset = False
+            try:
+                updated = latest_vocab()
+                updated["status"] = "New"
+                updated.loc[updated["note"] != EPUB_NOTE, "note"] = ""  # keep the EPUB mark
+                st.session_state.vocab_df = save_vocab(updated)
+                st.toast("Semua status dikembalikan ke New.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Gagal mereset status: {exc}")
 
     st.divider()
     st.download_button(
