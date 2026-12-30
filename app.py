@@ -1417,9 +1417,10 @@ def _supabase_rows(params: dict) -> list[dict]:
             return rows
 
 
-def _epub_word(vocab: Any, text: Any, phrase: Any, arti: Any, konteks: Any, catatan: Any) -> dict[str, str]:
-    clean = [" ".join(str(value or "").split()) for value in (vocab, text, phrase, arti, konteks, catatan)]
-    word = dict(zip(("vocab", "text", "phrase", "arti", "konteks", "catatan"), clean))
+def _epub_word(vocab: Any, text: Any, phrase: Any, phrase_id: Any, arti: Any, konteks: Any, catatan: Any) -> dict[str, str]:
+    values = (vocab, text, phrase, phrase_id, arti, konteks, catatan)
+    clean = [" ".join(str(value or "").split()) for value in values]
+    word = dict(zip(("vocab", "text", "phrase", "phrase_id", "arti", "konteks", "catatan"), clean))
     word["vocab"] = word["vocab"] or word["text"]
     return word
 
@@ -1455,7 +1456,10 @@ def load_epub_book(book_sha256: str) -> list[dict[str, str]]:
         "order": "updated_at.desc,run_id,batch_key",
     })
     return [
-        _epub_word(w.get("base"), w.get("text"), w.get("contoh"), w.get("arti"), w.get("konteks"), w.get("catatan"))
+        _epub_word(
+            w.get("base"), w.get("text"), w.get("contoh"), w.get("contoh_arti"),
+            w.get("arti"), w.get("konteks"), w.get("catatan"),
+        )
         for row in rows for w in row["result"].get("words", [])
     ]
 
@@ -1476,9 +1480,11 @@ def read_glossary(data: bytes) -> list[dict[str, str]]:
                     label = paragraph.find(f"{_XHTML}em")
                     if label is not None and label.text:
                         fields[label.text.strip().rstrip(":")] = label.tail or ""
+                    elif "Contoh" in fields and len(paragraph) == 0:  # "(terjemahan)" under Contoh
+                        fields["terjemahan"] = (paragraph.text or "").strip().removeprefix("(").removesuffix(")")
                 words.append(_epub_word(
-                    heading.text, "", fields.get("Contoh"), fields.get("Arti"),
-                    fields.get("Dalam konteks ini"), fields.get("Catatan"),
+                    heading.text, "", fields.get("Contoh"), fields.get("terjemahan"),
+                    fields.get("Arti"), fields.get("Dalam konteks ini"), fields.get("Catatan"),
                 ))
     return words
 
@@ -1555,6 +1561,8 @@ def build_epub_front(word: dict) -> str:
 
 def build_epub_back(word: dict) -> str:
     parts = ['<hr style="border:0;border-top:1px dashed #999;margin:0.35em 0 1.25em 0;">']
+    if word["phrase_id"]:  # Indonesian version of the sentence on the front
+        parts.append(f'<div style="margin:0 0 1.35em 0;line-height:1.65;"><i>({_esc(word["phrase_id"])})</i></div>')
     for label, field in (("Arti", "arti"), ("Dalam konteks ini", "konteks"), ("Catatan", "catatan")):
         if word[field]:
             parts.append(
