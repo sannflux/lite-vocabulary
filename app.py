@@ -1484,10 +1484,13 @@ def _supabase_rows(params: dict) -> list[dict]:
             return rows
 
 
-def _epub_word(vocab: Any, text: Any, phrase: Any, phrase_id: Any, arti: Any, konteks: Any, catatan: Any) -> dict[str, str]:
-    values = (vocab, text, phrase, phrase_id, arti, konteks, catatan)
+def _epub_word(
+    vocab: Any, text: Any, phrase: Any, phrase_id: Any, arti: Any, konteks: Any, catatan: Any, kalimat: Any = "",
+) -> dict[str, str]:
+    """`phrase` is the example sentence; `kalimat` is the sentence from the book itself."""
+    values = (vocab, text, phrase, phrase_id, arti, konteks, catatan, kalimat)
     clean = [" ".join(str(value or "").split()) for value in values]
-    word = dict(zip(("vocab", "text", "phrase", "phrase_id", "arti", "konteks", "catatan"), clean))
+    word = dict(zip(("vocab", "text", "phrase", "phrase_id", "arti", "konteks", "catatan", "kalimat"), clean))
     word["vocab"] = word["vocab"] or word["text"]
     return word
 
@@ -1525,7 +1528,7 @@ def load_epub_book(book_sha256: str) -> list[dict[str, str]]:
     return [
         _epub_word(
             w.get("base"), w.get("text"), w.get("contoh"), w.get("contoh_arti"),
-            w.get("arti"), w.get("konteks"), w.get("catatan"),
+            w.get("arti"), w.get("konteks"), w.get("catatan"), w.get("kalimat"),
         )
         for row in rows for w in row["result"].get("words", [])
     ]
@@ -1552,6 +1555,7 @@ def read_glossary(data: bytes) -> list[dict[str, str]]:
                 words.append(_epub_word(
                     heading.text, "", fields.get("Contoh"), fields.get("terjemahan"),
                     fields.get("Arti"), fields.get("Dalam konteks ini"), fields.get("Catatan"),
+                    heading.get("title"),
                 ))
     return words
 
@@ -1623,6 +1627,11 @@ def build_epub_front(word: dict) -> str:
         match = _find_vocab_match(phrase, vocab) or _find_vocab_match(phrase, word["text"])
         sentence = _highlight_html(phrase, match.start(), match.end()) if match else _esc(phrase)
         front += f'<div style="line-height:1.65;">{sentence}</div>'
+    book = word.get("kalimat", "")
+    if book:  # the passage that "Dalam konteks ini" talks about
+        match = _find_vocab_match(book, word["text"]) or _find_vocab_match(book, vocab)
+        sentence = _highlight_html(book, match.start(), match.end()) if match else _esc(book)
+        front += f'<div style="margin:0.9em 0 0 0;line-height:1.6;font-size:0.9em;">📖 <i>{sentence}</i></div>'
     return front
 
 
